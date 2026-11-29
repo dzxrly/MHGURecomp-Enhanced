@@ -240,7 +240,7 @@ static void em_send(Cpu *c) {
 // Another game left one of this zone's small monsters out (it hears its own messages no more than we do)
 static void cap_received(const void *data, uint32_t len) {
     CapMsg m;
-    if (len < sizeof m) return;
+    if (len != sizeof m) return;
     memcpy(&m, data, sizeof m);
     if (m.slot > 3 || m.area > 12 || m.id < ZAKO_FIRST || m.id == 0xffff) return;
     uint64_t now = plat_now_ns();

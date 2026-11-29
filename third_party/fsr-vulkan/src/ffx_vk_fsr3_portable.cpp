@@ -174,10 +174,13 @@ static FfxBackbufferTransferFunction toFfxTransferFunction(
 
 static void ffxMessage(FfxMsgType type, const wchar_t* message)
 {
-    const wchar_t* prefix = type == FFX_MESSAGE_TYPE_ERROR
-        ? L"portable FSR3 error: "
-        : L"portable FSR3 warning: ";
-    std::fwprintf(stderr, L"%ls%ls\n", prefix, message ? message : L"(no message)");
+    // The game log uses byte-oriented stderr. FidelityFX's diagnostics are English.
+    char narrow[480];
+    size_t length = 0;
+    for (const wchar_t* p = message ? message : L"(no message)"; *p && length < sizeof narrow - 1; ++p)
+        narrow[length++] = *p <= 0x7f ? static_cast<char>(*p) : '?';
+    narrow[length] = '\0';
+    std::fprintf(stderr, "[fsr] FidelityFX %s: %s\n", type == FFX_MESSAGE_TYPE_ERROR ? "error" : "warning", narrow);
 }
 
 static uint32_t findMemoryType(
@@ -481,6 +484,7 @@ extern "C" FfxVkPortableResult ffxVkPortableUpscaleContextCreate(
         &backend, ffxGetDeviceVK(&vkDeviceContext), reinterpret_cast<void*>(alignedAddress),
         result->scratchSize, 1);
     if (ffxResult != FFX_OK) {
+        std::fprintf(stderr, "[fsr] ffxGetInterfaceVK failed: FidelityFX error 0x%08x\n", static_cast<unsigned>(ffxResult));
         std::free(result->scratchAllocation);
         delete result;
         return fromFfxResult(ffxResult);
@@ -501,6 +505,8 @@ extern "C" FfxVkPortableResult ffxVkPortableUpscaleContextCreate(
     ffxResult = ffxFsr3UpscalerContextCreate(&result->ffxContext, &description);
     activeBackendCreateTracker = nullptr;
     if (ffxResult != FFX_OK) {
+        std::fprintf(stderr, "[fsr] ffxFsr3UpscalerContextCreate failed: FidelityFX error 0x%08x\n",
+            static_cast<unsigned>(ffxResult));
         if (createTracker.created)
             ffxFsr3UpscalerContextDestroy(&result->ffxContext);
         std::free(result->scratchAllocation);

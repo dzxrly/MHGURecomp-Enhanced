@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <spawn.h>
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/ucontext.h>
@@ -153,6 +155,14 @@ bool plat_wait_process(unsigned long pid) {
         if (kill((pid_t)pid, 0) < 0) return errno == ESRCH;
         nanosleep(&pause, NULL);
     }
+    return false;
+}
+
+bool plat_lock_file(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;  // The descriptor holds the lock until process exit.
+    close(fd);
     return false;
 }
 

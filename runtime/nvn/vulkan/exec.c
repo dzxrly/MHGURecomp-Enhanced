@@ -2309,6 +2309,11 @@ static void load_program(void *arg) {
 static void progcache_open(void) {
     if (getenv("MHGU_NO_PROGRAM_CACHE") || getenv("MHGU_SAVE_GLSL") || getenv("MHGU_SAVE_MSL") || getenv("MHGU_NO_DISCARD"))
         return;
+    mkdir("cache", 0755);
+    if (!plat_lock_file("cache/lock")) {
+        LOG("[shader] program cache: cache/lock unavailable; bypassing program and pipeline records\n");
+        return;
+    }
     CacheHeader hdr = {"MHGUPRG", sizeof(ProgRec)}, fh;
     hdr.stamp = hash_words(hdr.stamp, (uint64_t[]){CACHE_FORMAT}, 8);
 #ifdef SHADER_ID
@@ -2319,7 +2324,6 @@ static void progcache_open(void) {
     if (!plat_exe_path(exe, sizeof exe) || stat(exe, &es)) return;
     hdr.stamp = hash_words(hdr.stamp, (uint64_t[]){(uint64_t)es.st_size, (uint64_t)es.st_mtime}, 16);
 #endif
-    mkdir("cache", 0755);
     uint64_t t0 = plat_now_ns();
     int n = 0, used = 0;
     long good = 0;

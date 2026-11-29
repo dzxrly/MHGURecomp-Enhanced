@@ -3,7 +3,8 @@
 //   MHGU_GPU=<index>       which Vulkan device (default: the first discrete GPU)
 //   MHGU_VSYNC=0|1         0: no vsync (tearing possible, lowest latency), 1: classic vsync (FIFO). Default: the
 //                          settings' VSync - On: mailbox (no tearing; the game paces itself), FIFO where there is
-//                          none (the R9's driver), Off: immediate. MHGU_VK_PRESENT=fifo|mailbox|immediate picks the present mode directly.
+//                          none (the R9's driver), Off: immediate, then mailbox, then FIFO if unavailable.
+//                          MHGU_VK_PRESENT=fifo|mailbox|immediate overrides the preferred mode.
 //   MHGU_SHOT_AT=<frame>[,<frame>...]   save the window image at those presented frames as shots/frame_N.png
 //   MHGU_FPS=1             frames per second in the log every 2 s
 #include <SDL3/SDL.h>
@@ -490,6 +491,14 @@ static VkPresentModeKHR present_mode(void) {
     if (n > 16) n = 16;
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
+    // Streamline still requires immediate presentation; the native fallback can use mailbox after it is disabled.
+    if (want == VK_PRESENT_MODE_IMMEDIATE_KHR && fg_backend != FG_DLSS) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (m[i] != VK_PRESENT_MODE_MAILBOX_KHR) continue;
+            LOG("[vk] present mode immediate not available: mailbox\n");
+            return VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+    }
     LOG("[vk] present mode %s not available: FIFO (vsync)\n", e);
     return VK_PRESENT_MODE_FIFO_KHR;
 }

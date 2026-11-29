@@ -259,6 +259,12 @@ bool plat_exe_path(char *buf, size_t size) {
     return n > 0 && n < size;
 }
 
+bool plat_lock_file(const char *path) {
+    // No sharing or inheritance. Windows closes this handle on process exit.
+    return CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL) != INVALID_HANDLE_VALUE;
+}
+
 // Started on its own (no game folder given): run in the executable's folder (MHGU_HOME: in that folder instead, created
 // if missing - the settings, caches, mods and log there, the build folder untouched); a console window that is ours
 // alone (a double-click in Explorer, a shortcut) goes away, the log goes to log.txt and fatal errors show a message box.
