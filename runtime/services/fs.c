@@ -5,10 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "../forge.h"
 #include "../hle.h"
 #include "../ipc.h"
+#include "../kernel.h"
 #include "../mods.h"
 #include "../romfs.h"
 
@@ -67,8 +70,166 @@ static Service *open_romfs_storage(void) {
 #define MAX_PENDING 16
 typedef struct { char path[1100]; bool deleted, created; } Pending;  // created: the new content is in path + TMP_EXT
 typedef struct { char root[1024]; bool journal; int npending; Pending pending[MAX_PENDING]; } HostFs;
-typedef struct { int fd; char path[1100]; } HostFile;
+typedef struct HostFile {
+    int fd;
+    bool writes, save;
+    char path[1100];
+    struct HostFile *next_writer;
+    uint64_t thread, opened, closed;
+    char callers[160], plugins[200];
+} HostFile;
 typedef struct { DIR *d; char path[1024]; int mode; } HostDir;
+
+// FileSystemAccessor::Commit checks its open-file list before issuing the host commit. Forge plugins can commit
+// from the main thread while the save thread still writes. Wait before entering the SDK, and reserve the writer's
+// slot before opening a host fd so a commit cannot start while the SDK is still adding that file to its list.
+#define COMMIT_WAIT_NS 10000000000ull
+#define ACC_COMMIT_SYM "_ZN2nn2fs6detail18FileSystemAccessor6CommitEv"
+#define ACC_OPEN_FILES 0x20u  // SDK FileSystemAccessor open-file list sentinel; next at +4
+#define FILE_OPEN_MODE 0x18u  // SDK FileAccessor OpenMode; bit 1 means writing
+#define RECENT_CLOSED 4
+static pthread_mutex_t writers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t writers_changed = PTHREAD_COND_INITIALIZER;
+static HostFile *writers;
+static HostFile recent_closed[RECENT_CLOSED];
+static unsigned close_index, close_count;
+static uint64_t committing_thread;
+static uint32_t commit_entry;
+
+static uint64_t current_thread_id(void) {
+    KThread *thread = kernel_current_thread();
+    return thread ? thread->id : 0;
+}
+
+static void wait_for_writer_change(void) {  // writers_lock held
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 2000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000;
+    }
+    pthread_cond_timedwait(&writers_changed, &writers_lock, &until);
+}
+
+static bool reserve_writer(HostFile *file) {
+    file->thread = current_thread_id();
+    Cpu *c = kernel_current_cpu();
+    if (c) {
+        kernel_game_callers(c->r[13], file->callers, sizeof file->callers);
+        forge_stack_plugins(c->r[13], file->plugins, sizeof file->plugins);
+    }
+    pthread_mutex_lock(&writers_lock);
+    uint64_t start = plat_now_ns();
+    while (file->save && committing_thread && committing_thread != file->thread) {
+        if (plat_now_ns() - start >= COMMIT_WAIT_NS) {
+            pthread_mutex_unlock(&writers_lock);
+            LOG("[fs] timed out opening %s for writing during a save commit\n", file->path);
+            return false;
+        }
+        wait_for_writer_change();
+    }
+    file->opened = plat_now_ns();
+    file->next_writer = writers;
+    writers = file;
+    pthread_mutex_unlock(&writers_lock);
+    return true;
+}
+
+static void release_writer(HostFile *file) {
+    pthread_mutex_lock(&writers_lock);
+    for (HostFile **p = &writers; *p; p = &(*p)->next_writer) {
+        if (*p != file) continue;
+        *p = file->next_writer;
+        break;
+    }
+    if (file->fd >= 0) {
+        file->closed = plat_now_ns();
+        recent_closed[close_index] = *file;
+        close_index = (close_index + 1) % RECENT_CLOSED;
+        if (close_count < RECENT_CLOSED) close_count++;
+    }
+    pthread_cond_broadcast(&writers_changed);
+    pthread_mutex_unlock(&writers_lock);
+}
+
+static void log_writer(const char *tag, const HostFile *file, uint64_t now) {
+    char closed[48] = "";
+    if (file->closed) snprintf(closed, sizeof closed, ", closed %.0f ms ago", (now - file->closed) / 1e6);
+    LOG("%s: %s, opened %.0f ms ago%s by guest thread %llu, game callers:%s%s%s\n", tag, file->path,
+        (now - file->opened) / 1e6, closed, (unsigned long long)file->thread,
+        file->callers[0] ? file->callers : " (none found)", file->plugins[0] ? ", Forge callers:" : "", file->plugins);
+}
+
+int fs_log_open_writes(const char *tag) {
+    int count = 0;
+    pthread_mutex_lock(&writers_lock);
+    uint64_t now = plat_now_ns();
+    for (HostFile *file = writers; file; file = file->next_writer, count++) log_writer(tag, file, now);
+    for (unsigned i = 0; i < close_count; i++) {
+        const HostFile *file = &recent_closed[(close_index + RECENT_CLOSED - 1 - i) % RECENT_CLOSED];
+        if (now - file->closed >= 5000000000ull) break;
+        log_writer(tag, file, now);
+        count++;
+    }
+    pthread_mutex_unlock(&writers_lock);
+    return count;
+}
+
+static bool sdk_has_writer(uint32_t accessor) {
+    uint32_t head = accessor + ACC_OPEN_FILES;
+    // A closing host fd leaves the SDK list a moment later. Its own commit checks that list again under its lock.
+    uint32_t file = __atomic_load_n((const uint32_t *)G2H(head + 4), __ATOMIC_RELAXED);
+    for (int n = 0; file != head && n < 256 && kernel_mapped(file, FILE_OPEN_MODE + 4); n++) {
+        if (__atomic_load_n((const uint32_t *)G2H(file + FILE_OPEN_MODE), __ATOMIC_RELAXED) & 2) return true;
+        file = __atomic_load_n((const uint32_t *)G2H(file + 4), __ATOMIC_RELAXED);
+    }
+    return false;
+}
+
+static void commit_guard(Cpu *c) {
+    uint64_t me = current_thread_id();
+    uint64_t start = plat_now_ns();
+    bool waited = false;
+    pthread_mutex_lock(&writers_lock);
+    for (;;) {
+        bool busy = committing_thread && committing_thread != me;
+        bool own_writer = false, other_writer = false;
+        for (HostFile *file = writers; file; file = file->next_writer) {
+            own_writer |= file->save && file->thread == me;
+            other_writer |= file->save && file->thread != me;
+        }
+        if (!busy && (own_writer || (!other_writer && !sdk_has_writer(c->r[0])))) break;
+        if (plat_now_ns() - start >= COMMIT_WAIT_NS) {
+            LOG("[fs] save commit timed out waiting for another thread\n");
+            if (busy) {
+                pthread_mutex_unlock(&writers_lock);
+                RET(MAKE_RESULT(2, 4000));
+                return;
+            }
+            break;  // let the SDK report an unclosed writer, as usual
+        }
+        waited = true;
+        wait_for_writer_change();
+    }
+    uint64_t outer = committing_thread;
+    committing_thread = me;
+    pthread_mutex_unlock(&writers_lock);
+    if (waited) LOG("[fs] save commit on guest thread %llu waited %.0f ms for other writers\n",
+                    (unsigned long long)me, (plat_now_ns() - start) / 1e6);
+    fnhook_call_next(c, commit_entry);
+    pthread_mutex_lock(&writers_lock);
+    committing_thread = outer;
+    pthread_cond_broadcast(&writers_changed);
+    pthread_mutex_unlock(&writers_lock);
+}
+
+void fs_commit_guard_init(void) {
+    if (getenv("MHGU_NO_COMMIT_GUARD")) return;
+    commit_entry = loader_find_symbol(ACC_COMMIT_SYM);
+    if (!commit_entry || !fnhook_set_outer(commit_entry, hle_register("fs:commit_guard", commit_guard)))
+        LOG("[fs] %s unavailable: save commits cannot wait for other threads' writes\n", ACC_COMMIT_SYM);
+}
 
 static const char *in_path(IpcReq *req, int i) {
     if (i < req->nx) return gstr((uint32_t)req->x[i].addr);
@@ -259,6 +420,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
 static void file_close(Service *s) {
     HostFile *f = s->state;
     if (f->fd >= 0) close(f->fd);
+    if (f->writes) release_writer(f);
     free(f);
 }
 
@@ -325,7 +487,8 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
     if (ENV("MHGU_LOG_FILES")) LOG("[fs] IFileSystem cmd %u %s\n", req->cmd, p);
-    Pending *q = fs->journal ? pending(fs, p) : NULL;  // (save mounts: changes not committed yet)
+    bool open_for_write = req->cmd == 8 && (IN(uint32_t, 0) & 2);
+    Pending *q = fs->journal && !open_for_write ? pending(fs, p) : NULL;
     struct stat sb;
     char tmp[1200];
     tmp_path(p, TMP_EXT, tmp, sizeof tmp);
@@ -382,15 +545,31 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 8: {  // OpenFile(mode)
-        uint32_t mode = IN(uint32_t, 0);
-        if (q && !q->created && q->deleted) { resp->result = FS_PATH_NOT_FOUND; break; }
-        bool fresh = q && q->created;  // (opens the uncommitted new content)
-        if (!fresh && strstr(fs->root, "/save_")) { void bonus_fill(const char *); bonus_fill(p); }  // (bonus.c)
-        int fd = open(fresh ? tmp : p, ((mode & 2) ? O_RDWR : O_RDONLY) | O_BINARY);
-        if (fd < 0) { resp->result = errno_result(); break; }
         HostFile *f = calloc(1, sizeof *f);
-        f->fd = fd;
+        if (!f) { resp->result = MAKE_RESULT(2, 4000); break; }
+        f->fd = -1;
+        f->writes = open_for_write;
+        f->save = fs->journal;
         strlcpy(f->path, p, sizeof f->path);
+        if (f->writes && !reserve_writer(f)) {
+            free(f);
+            resp->result = MAKE_RESULT(2, 4000);
+            break;
+        }
+        if (f->save && f->writes) q = pending(fs, p);  // a commit may have finished while waiting for the slot
+        if (q && !q->created && q->deleted) {
+            resp->result = FS_PATH_NOT_FOUND;
+        } else {
+            bool fresh = q && q->created;  // (opens the uncommitted new content)
+            if (!fresh && strstr(fs->root, "/save_")) { void bonus_fill(const char *); bonus_fill(p); }  // (bonus.c)
+            f->fd = open(fresh ? tmp : p, (f->writes ? O_RDWR : O_RDONLY) | O_BINARY);
+            if (f->fd < 0) resp->result = errno_result();
+        }
+        if (f->fd < 0) {
+            if (f->writes) release_writer(f);
+            free(f);
+            break;
+        }
         Service *fsvc = service_new("IFile", file, f);
         fsvc->on_close = file_close;
         ipc_return_object(resp, fsvc);

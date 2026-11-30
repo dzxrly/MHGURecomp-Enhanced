@@ -15,6 +15,7 @@ void rt_fatal_trace(void) { abort(); }
 uint32_t kernel_heap_size(void) { return 0; }
 uint8_t g_fnhook[0x03000000u >> 5];
 bool fnhook_entry_word(uint32_t pc, uint32_t *word) { (void)pc; (void)word; return false; }
+bool mods_code_word(uint32_t pc, uint32_t *word) { (void)pc; (void)word; return false; }
 uint64_t plat_now_ns(void) { return 0; }
 bool kernel_mapped(uint64_t addr, uint32_t size) { (void)addr; (void)size; return false; }
 void forge_guest_fault(uint32_t pc, uint32_t addr, int size, int write, const char *why) {

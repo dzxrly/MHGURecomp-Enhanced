@@ -48,6 +48,8 @@ uint64_t input_npad_state(int32_t sticks[4]) {
 static void fill_state(Cpu *c) {
     emsync_tick();  // (multiplayer small monster sync: on the game's thread, once a frame is plenty)
     hpscale_tick();  // (the hub host's [Monster HP] settings to the others)
+    hitsync_tick();  // (announce lag compensation to the other hunters)
+    ldn_hunter_name_update();
     chat_tick(c);  // (a line typed after "/": sent as a shoutout is, runtime/hle/chat.c)
     uint8_t *s = ARGP(0);
     uint32_t id = LD32(ARG(1));

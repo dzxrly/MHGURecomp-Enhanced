@@ -74,7 +74,10 @@
     .sync_small_monsters = 0, \
     .ldn_server = "", \
     .ldn_key = "", \
+    .ldn_friend_requests = 1, \
+    .lag_compensation = 1, \
     .share_urgent = 1, \
+    .share_deviant = 1, \
     /* [Village Quests and Monster HP] */ \
     .village_in_hub = 1, \
     .hp = {{1, 1, 1, 1}, 2}, \
@@ -360,11 +363,18 @@ static const char DEFAULT_INI[] =
     "Key =\n"
     "\n"
     "; Sync small monsters between players in multiplayer.\n"
-    "; (Currently off by default, pending a bug investigation where small monsters may refuse to attack players)\n"
     "; Default: Off\n"
     "SyncSmallMonsters = Off\n"
+    "; Use the attacking hunter's hit result when both clients enable this.\n"
+    "LagCompensation = On\n"
     "; Count an unlocked Urgent quest cleared as a guest in your own save.\n"
     "ShareUrgentCredit = On\n"
+    "; Count an unlocked Deviant quest cleared as a guest in your own save.\n"
+    "ShareDeviantCredit = On\n"
+    "; Let other hunters see your friend code in shared hubs and send friend requests.\n"
+    "FriendRequests = On\n"
+    "FriendOnlineNotices = Off\n"
+    "FriendHubNotices = Off\n"
     "\n"
     "[Monster HP]\n"
     "; Playercount-specific HP multipliers for monsters in Hub quests.\n"
@@ -406,6 +416,9 @@ static const char DEFAULT_INI[] =
     "MuteInBackground = Off\n"
     "\n"
     "[Application]\n"
+    "; Experimental x64 JIT for interpreted guest code. Restart to apply.\n"
+    "JIT = Off\n"
+    "\n"
     "; Folder containing save_0. Empty uses the usual save folder. Restart to apply. Existing saves are not moved.\n"
     "SaveLocation =\n"
     "\n"
@@ -469,14 +482,14 @@ static bool parse_size(const char *v, int *w, int *h) {
 }
 
 // [Monster HP] factors: "0.6", "0.6x", or a comma separated list of up to four (squashed: no spaces). The count read,
-// 0 when one is not a number in HP_SCALE_MIN..HP_SCALE_MAX.
+// 0 when one is not a finite number. Clamp saved values from older versions.
 static int parse_factors(const char *v, float f[4]) {
     int n = 0;
     while (*v && n < 4) {
         char *end;
         float x = strtof(v, &end);
-        if (end == v || !(x >= HP_SCALE_MIN && x <= HP_SCALE_MAX)) return 0;
-        f[n++] = x;
+        if (end == v || !isfinite(x)) return 0;
+        f[n++] = hp_clamp(x, HP_SCALE_MIN);
         v = end + (*end == 'x');
         if (*v == ',') v++;
         else if (*v) return 0;
@@ -532,7 +545,7 @@ static bool parse_aspect(const char *v, float *out) {
 #define ERR_NR "Invalid NR runtime, model preset, style, strength, mask or effect layers."
 #define ERR_NET "Invalid port or Join address list (no newlines, ';' or '#')."
 #define ERR_SERVER "Invalid hub server or matchmaking key (no newlines, ';' or '#')."
-#define ERR_HP "HP factors must be 0.05-20."
+#define ERR_HP "HP factors must be 0.5-10."
 #define ERR_VILLAGE "Invalid village HP or quest override count."
 #define ERR_CONFIRM "Invalid menu confirmation policy."
 #define ERR_SCALE "Invalid interface scale."
@@ -604,13 +617,19 @@ const ConfigSetting g_settings[] = {
     {"Multiplayer", "Server", SET_TEXT, F(ldn_server), sizeof g_config.ldn_server, 0, 0, NULL, NULL, false, ERR_SERVER},
     {"Multiplayer", "Key", SET_TEXT, F(ldn_key), sizeof g_config.ldn_key, 0, 0, NULL, NULL, false, ERR_SERVER},
     ON_OFF("Multiplayer", "SyncSmallMonsters", sync_small_monsters, false),
+    ON_OFF("Multiplayer", "LagCompensation", lag_compensation, false),
     ON_OFF("Multiplayer", "ShareUrgentCredit", share_urgent, false),
+    ON_OFF("Multiplayer", "ShareDeviantCredit", share_deviant, false),
+    ON_OFF("Multiplayer", "FriendRequests", ldn_friend_requests, false),
+    ON_OFF("Multiplayer", "FriendOnlineNotices", ldn_friend_online_notices, false),
+    ON_OFF("Multiplayer", "FriendHubNotices", ldn_friend_hub_notices, false),
+    ON_OFF("Application", "JIT", jit, true),
     {"Monster HP", "1Player|1Players", SET_FACTOR, F(hp.scale[0]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
     {"Monster HP", "2Players|2Player", SET_FACTOR, F(hp.scale[1]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
     {"Monster HP", "3Players|3Player", SET_FACTOR, F(hp.scale[2]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
     {"Monster HP", "4Players|4Player", SET_FACTOR, F(hp.scale[3]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
     ON_OFF("Village Quests", "VillageQuestsInHub", village_in_hub, false),
-    {"Village Quests", "HubHP", SET_FACTOR, F(hp.village), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_VILLAGE},
+    {"Village Quests", "HubHP", SET_FACTOR, F(hp.village), 0, HP_VILLAGE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_VILLAGE},
     ON_OFF("Bonus Content", "BonusContent", bonus_content, false),
     {"Audio", "Volume", SET_INT, F(volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Audio", "MuteInBackground", mute_in_background, false),
@@ -713,7 +732,7 @@ bool config_parse(const ConfigSetting *s, const char *value, Config *c) {
     }
     case SET_FACTOR:
         if (parse_factors(v, f) != 1) return false;
-        *field_float(s, c) = f[0];
+        *field_float(s, c) = hp_clamp(f[0], s->min);
         return true;
     case SET_CHOICE:
         if (!spelled(s->choices, v, &index)) return false;

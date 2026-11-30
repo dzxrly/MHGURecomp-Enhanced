@@ -60,5 +60,6 @@ void kernel_signal(KObject *o);  // caller holds g_klock
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 int kernel_stack_callers(uint32_t sp, char *line, size_t size);  // " addr addr ...": the game's calls, from the stack
+int kernel_game_callers(uint32_t sp, char *line, size_t size);   // scan further for callers in the game's main module
 void kernel_log_guest_stack(const char *tag, const Cpu *c);       // logs tag, lr and those callers
 uint32_t kernel_heap_size(void);

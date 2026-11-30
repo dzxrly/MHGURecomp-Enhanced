@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@ typedef struct {
     uint32_t off;
     Dir *parent;
     char *rpath;        // path inside the RomFS
+    int8_t partial;     // archive compared against the file it replaces: 1 partial, 2 complete, 0 unchecked
 } File;
 struct Dir {
     char *name;
@@ -80,6 +82,64 @@ static Dir *scan(const char *path, const char *name, int depth) {
     return dir;
 }
 
+static bool is_arc(const char *name) {
+    size_t len = strlen(name);
+    return len > 4 && !strcasecmp(name + len - 4, ".arc");
+}
+
+// Check archive entry tables concurrently before merging one overlay. This avoids opening thousands of mod files
+// one by one on Windows. The merge itself still runs serially in load order, including archives shared by mods.
+typedef struct { const char *original; File *file; } ArcCheck;
+typedef struct { ArcCheck *items; int count, capacity; atomic_int next; } ArcChecks;
+
+static void collect_arc_checks(const Dir *dst, const Dir *src, ArcChecks *checks) {
+    for (int i = 0; i < src->nfiles; i++) {
+        File *file = src->files[i];
+        if (!is_arc(file->name)) continue;
+        for (int k = 0; k < dst->nfiles; k++) {
+            const File *original = dst->files[k];
+            if (strcasecmp(original->name, file->name)) continue;
+            if (!original->orig) {
+                if (checks->count == checks->capacity) {
+                    checks->capacity = checks->capacity ? checks->capacity * 2 : 256;
+                    checks->items = realloc(checks->items, sizeof *checks->items * checks->capacity);
+                    if (!checks->items) FATAL("cannot allocate mod archive checks\n");
+                }
+                checks->items[checks->count++] = (ArcCheck){original->path, file};
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < src->ndirs; i++) {
+        for (int k = 0; k < dst->ndirs; k++) {
+            if (strcasecmp(dst->dirs[k]->name, src->dirs[i]->name)) continue;
+            collect_arc_checks(dst->dirs[k], src->dirs[i], checks);
+            break;
+        }
+    }
+}
+
+static void *check_arcs(void *arg) {
+    ArcChecks *checks = arg;
+    for (int i; (i = atomic_fetch_add_explicit(&checks->next, 1, memory_order_relaxed)) < checks->count;) {
+        ArcCheck *check = &checks->items[i];
+        check->file->partial = arc_partial(check->original, check->file->path) ? 1 : 2;
+    }
+    return NULL;
+}
+
+static void check_overlay_arcs(const Dir *dst, const Dir *src) {
+    ArcChecks checks = {0};
+    collect_arc_checks(dst, src, &checks);
+    pthread_t workers[15];  // the calling thread takes checks too
+    int count = 0;
+    if (checks.count >= 32)
+        for (; count < 15 && !pthread_create(&workers[count], NULL, check_arcs, &checks); count++) {}
+    check_arcs(&checks);
+    for (int i = 0; i < count; i++) pthread_join(workers[i], NULL);
+    free(checks.items);
+}
+
 // overlay `src` onto `dst`: its files replace or join dst's, its folders merge. Names match in any case (a mod's
 // nativenx/ is the game's nativeNX/: Windows doesn't tell them apart either); the game's own spelling stays.
 static int merge(Dir *dst, Dir *src) {
@@ -90,10 +150,9 @@ static int merge(Dir *dst, Dir *src) {
         while (k < dst->nfiles && strcasecmp(dst->files[k]->name, f->name)) k++;
         if (k < dst->nfiles) {
             File *d = dst->files[k];
-            size_t nl = strlen(f->name);
             char merged[1200];
             // (two mods' archives: both's changes. One with only some of the game's entries: those over the rest)
-            if (nl > 4 && !strcasecmp(f->name + nl - 4, ".arc") && (d->orig || arc_partial(d->path, f->path)) &&
+            if (is_arc(f->name) && (d->orig || (f->partial ? f->partial == 1 : arc_partial(d->path, f->path))) &&
                 arc_merge(d->orig ? d->orig : d->path, d->path, f->path, merged, sizeof merged)) {
                 struct stat st;
                 if (!stat(merged, &st)) {
@@ -203,6 +262,7 @@ bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays
     for (int i = 0; i < noverlays; i++) {
         Dir *o = scan(overlays[i], "", 0);
         if (!o) continue;
+        check_overlay_arcs(root, o);
         int n = merge(root, o);
         LOG("[romfs] mod %s: %d files\n", overlays[i], n);
     }

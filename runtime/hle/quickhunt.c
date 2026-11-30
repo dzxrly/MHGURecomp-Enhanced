@@ -3,6 +3,7 @@
 // (Continue), the character select (the first character) and the welcome message, then orders the quest and departs
 // at the first update of the town the save is in. The save is not changed (no quest fee is paid).
 // MHGU_QUICKHUNT=town: the same up to the town, and stays there.
+// MHGU_START_AREA=<n>: start a hunt in area n of its map.
 // Only quests of the town the save starts in: a Hub quest (10101...) departed from the Village stops on a call
 // through a missing vtable slot (main 0x2125b8, the stage's object; checked 2026-10-30 with no mods).
 //
@@ -26,10 +27,22 @@
 #define FLAG_ORDERED     0x01u
 #define FLAG_DEPART      0x08u
 #define TOWN_ONLY        0xffffffffu  // (MHGU_QUICKHUNT=town)
+#define FN_TOWN_MOVE     0x8bdfd0u    // town movement, including departure for a quest
 
 static uint32_t g_quest;          // the quest to start (0: off)
 static volatile bool g_in_town;   // set by the game thread at the first town update
 static bool g_done;
+static uint8_t g_start_area;
+
+// When departing, the town copies its chosen start area (+0xc9) into the quest.
+static void town_move(Cpu *c) {
+    uint32_t town = c->r[0];
+    if (LD32(town + 0xcc) == 2) {
+        LOG("[quickhunt] departing: start area %u, now %u\n", LD8(town + 0xc9), g_start_area);
+        ST8(town + 0xc9, g_start_area);
+    }
+    fnhook_call_original(c, FN_TOWN_MOVE);
+}
 
 static void town_idle(Cpu *c) {
     uint32_t area = c->r[0];
@@ -61,6 +74,11 @@ void quickhunt_poll(void) {
 }
 
 void quickhunt_init(void) {
+    const char *area = getenv("MHGU_START_AREA");
+    if (area && *area) {
+        g_start_area = (uint8_t)strtoul(area, NULL, 10);
+        fnhook_set(FN_TOWN_MOVE, hle_register("quickhunt:town_move", town_move));
+    }
     const char *e = getenv("MHGU_QUICKHUNT");
     if (!e || !*e) return;
     g_quest = !strcmp(e, "town") ? TOWN_ONLY : (uint32_t)strtoul(e, NULL, 10);

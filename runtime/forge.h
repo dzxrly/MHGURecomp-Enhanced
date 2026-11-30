@@ -25,6 +25,8 @@ void forge_nvn_device(uint32_t device);
 void forge_nvn_present(struct Cpu *c, uint32_t queue, uint32_t window, int index, const uint64_t *textures, int count);
 // runtime/hle/abort.c: the Forge file call this thread is in, with its plugin and file (NULL: none)
 const char *forge_abort_context(void);
+int forge_stack_plugins(uint32_t sp, char *line, size_t size);  // Forge callers on a guest stack
+int forge_log_open_files(const char *tag);  // log open Forge file handles
 
 // forge_imgui.c, for the overlay (on the game's thread, cpu: its Cpu)
 void forge_imgui_init(void *cpu);  // (after the ImGui context exists: plugins get it)

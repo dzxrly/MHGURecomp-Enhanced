@@ -12,6 +12,8 @@
 #include "gamelib.h"
 #include "engine_module.h"
 #include "config.h"
+#include "interp.h"
+#include "net/net.h"
 #include "hle.h"
 #include "kernel.h"
 #include "mods.h"
@@ -67,8 +69,11 @@ static void boot(const char *root) {
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
     hatestep_init();
+    shellstep_init();
+    atkstep_init();
     urgentcredit_init();
     dummy_init();
+    hitsync_init();
     partsync_init();
     emsync_init();
     mashrate_init();  // (mashing out of a stun at high frame rates: runtime/hle/mashrate.c)
@@ -76,6 +81,8 @@ static void boot(const char *root) {
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
     quickhunt_init();  // (debug, MHGU_QUICKHUNT: runtime/hle/quickhunt.c)
     camjit_init();  // (FSR: the main camera and its jitter: runtime/hle/camera_jitter.c)
+    { void fs_commit_guard_init(void); fs_commit_guard_init(); }
+    { void equipcheck_init(void); equipcheck_init(); }
     native_mouse_init();  // Switch GU keyboard/mouse angles and automatic weapon bindings
     keyboard_mouse_prompts_init();
     emtrace_init();  // (debug, MHGU_EMTRACE: runtime/hle/emtrace.c)
@@ -169,6 +176,7 @@ int main(int argc, char **argv) {
     { void fnprof_init(void); fnprof_init(); }
     crash_handler_install();
     ui_init();
+    g_interp_jit = g_config.jit;
     if (*g_config.save_location && !getenv("MHGU_SAVE_DIR")) {
         static char save[1024];
         if (!plat_use_folder(g_config.save_location, save, sizeof save)) {
@@ -179,6 +187,7 @@ int main(int argc, char **argv) {
         g_save_dir = save;
         LOG("[main] save folder (SaveLocation): %s\n", save);
     }
+    ldn_friends_start();
     engine_modules_init(MHGU_VERSION);
     // DLSS must choose its input size before the guest caches render dimensions.
     // Initialise the same backend here; nvnDeviceInitialize's later call is idempotent.

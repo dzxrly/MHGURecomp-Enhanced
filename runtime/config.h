@@ -24,8 +24,10 @@ enum { FXAA_ORIGINAL, FXAA_311 };  // [Anti-aliasing] FXAAMode (runtime/nvn/vulk
 
 // [Monster HP]: factors on the HP multiplier of Hub-type quests' large monsters
 #define HP_QUESTS_MAX 256
-#define HP_SCALE_MIN 0.05f
-#define HP_SCALE_MAX 20.0f
+#define HP_SCALE_MIN 0.5f
+#define HP_SCALE_MAX 10.0f
+#define HP_VILLAGE_MIN 1.0f
+static inline float hp_clamp(float v, float lo) { return v < lo ? lo : v > HP_SCALE_MAX ? HP_SCALE_MAX : v; }
 typedef struct {
     float scale[4];  // by the number of hunters (index: hunters - 1)
     float village;   // Village quests posted in the Hub / Pub: this first, then scale ([Village Quests] HubHP)
@@ -91,6 +93,9 @@ typedef struct {
     MouseConversion mouse_conversion;
     char ldn_server[256];     // [Multiplayer] Server: hub server for internet hubs (host[:port]); "" the default, "Off" none
     char ldn_key[64];         // [Multiplayer] Key: matchmaking key, hubs seen only by players with the same; "" public
+    int ldn_friend_requests, ldn_friend_online_notices, ldn_friend_hub_notices;
+    int lag_compensation, share_deviant;
+    int jit;                  // [Application] experimental interpreter JIT, applied at launch
     char chat_key[32];        // [Controls] ChatKey: the key that opens a line of chat (runtime/hle/chat.c), by SDL's
                               // name for it ("/", "Y"...); "" none
     int fxaa_mode;            // [Graphics] FXAAMode: FXAA_*, which FXAA draws while FXAA is on
@@ -215,6 +220,11 @@ void config_live_hp(HpScale *out);
 float config_live_hp_village(void);
 bool config_live_bonus_content(void);
 bool config_live_share_urgent(void);
+bool config_live_share_deviant(void);
+bool config_live_lag_compensation(void);
+bool config_live_friend_requests(void);
+bool config_live_friend_online_notices(void);
+bool config_live_friend_hub_notices(void);
 bool config_menu_chord(void);
 bool config_loading_indicator(void);
 bool config_restart_required(const Config *draft); // Raw cold fields vs this process's startup INI values.

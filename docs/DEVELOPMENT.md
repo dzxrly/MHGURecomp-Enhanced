@@ -93,7 +93,9 @@ The default build compiles a minimal pinned FFmpeg 9.0.2 with MP4/MOV demuxing, 
 
 `VERSION` contains the enhanced-edition semantic version, starting at `0.1.0`. `UPSTREAM_VERSION` identifies the stable MHGURecomp release corresponding to the selective integration. When a maintenance release includes validated upstream changes and the review covers a newer stable release, use that upstream release number. Record the actual adopted commits and deferred changes in the release notes. The prepared game library has its own compatibility check.
 
-Enhanced 0.3.9 corresponds to upstream stable 0.20.5. The review covers [f77f7ec through 125f6e3](https://github.com/morerokk/MHGURecomp/compare/f77f7ec...125f6e3) and [master through 1373663](https://github.com/morerokk/MHGURecomp/compare/125f6e3...1373663). Selected changes are the mailbox presentation fallback (1ccae37), FidelityFX diagnostics (ca2f2f9, adapted to the Enhanced Windows log), exact-size flood-cap messages (0eb1106, message check only) and a single writer for the translated program and pipeline records (5a4a8ca, after 0.20.5). A second process in the same working directory bypasses those records and can still render. See the release notes for deferred changes and validation.
+Enhanced 0.3.9 corresponds to upstream stable 0.20.5. The review covers [f77f7ec through 125f6e3](https://github.com/morerokk/MHGURecomp/compare/f77f7ec...125f6e3) and [master through 1373663](https://github.com/morerokk/MHGURecomp/compare/125f6e3...1373663). The first build adopted the mailbox presentation fallback (1ccae37), FidelityFX diagnostics (ca2f2f9, adapted to the Enhanced Windows log), exact-size flood-cap messages (0eb1106) and a single writer for the translated program and pipeline records (5a4a8ca, after 0.20.5). A second process in the same working directory bypasses those records and can still render.
+
+The same-version Windows refresh adds selected stable combat-timing, multiplayer, mod-loading and save fixes, plus the opt-in x64 interpreter JIT. Link protocol 4 and its hub server are integrated with Enhanced's existing multiplayer settings. Use the paired game library included in the refreshed download for the added equipment hooks. The updater compares version numbers, so installations already on 0.3.9 need to download the refreshed archive manually. See the release notes for exact coverage and validation.
 
 | Item | Format | Example |
 | --- | --- | --- |
@@ -248,6 +250,10 @@ The Forge loader supports 1.x plugins and the 2.0 file, draw callback and textur
 
 Enable engine modules in `engine_modules/enabled.txt` using one module folder name per line. On Windows, the binary is `engine_modules/<name>/<name>.dll`. See the [example](../extras/example-engine-module) and [host interface](../runtime/engine_module_api.h). The host checks the interface version before loading and calls the shutdown handler after GPU work drains.
 
+> JIT is just-in-time compilation of interpreted guest instructions.
+
+The experimental x64 JIT is off by default. Enable `[Application] JIT` in Misc and restart. `MHGU_JIT=0` keeps interpreted execution for troubleshooting. Mod branches targeting a relocated subsdk keep their original bytes visible to Forge plugins while executing at the relocated destination. Save commits wait for files still open for writing by other guest threads.
+
 `SaveLocation` points to the folder containing `save_0` and applies on restart. `MHGU_SAVE_DIR` takes precedence when set.
 
 F1 has nine pages: Graphics, Audio, Controls, Network, Misc, Mods, Cheats, Menu Options and Item Box. Host setting drafts are separate from saved/live state. Save validates and atomically replaces the INI; restart-only changes remain staged. Live values are published atomically. Unknown INI keys and user comments survive saving, while graphical keys are consolidated into `[Graphics]`. Missing NR controls gain documented defaults. Menu Options selects Gold, Blue or Hunter (default), with a 50–200% scale; dragging the tabs moves the menu, its corner resizes it, and Attach menu restores the attached layout. Ctrl+S or the top controller face button saves host settings; Item Box uses its own explicit Apply quantity action.
@@ -284,17 +290,21 @@ For graphics changes, verify both the saved configuration and the active backend
 
 ### Small monster sync
 
-With `SyncSmallMonsters` on, one player runs each shared area's small monsters. If a monster sends more than 20 action updates in a one-second window, it returns to local simulation for that stay in the area. Patched receivers also cap incoming action updates from older clients. Other monster messages and large-monster actions keep their existing paths.
+With `SyncSmallMonsters` on, one player runs each shared area's small monsters. If a monster sends more than 20 action updates in a one-second window, it returns to local simulation for that stay in the area. Patched receivers also cap incoming action updates from older clients. A Zamite that latches onto a hunter is temporarily controlled by the bitten hunter's client until it detaches.
 
 ### Part break synchronization
 
 The client running a large monster sends changed break and sever counters when they occur. Updated peers apply them during collision updates, including while the monster stays down and does not send a new action. The receiver accepts updates from its own quest and checks the monster's owner when known.
 
-Both features use the existing Enhanced link protocol. Older clients ignore the additional messages and keep their original behavior.
+With `LagCompensation` on, the attacking hunter can report melee, bow and bowgun hits to the player controlling a large monster. The owner accepts a report from a hunter in the same quest when both clients have enabled the feature. The monster's normal damage path applies the report before part-break synchronization runs.
+
+`ShareDeviantCredit` records guest clears for Deviant quests the player has already unlocked. The Misc page offers Original and Rebalanced monster HP presets. The hub host's multipliers apply to all participants.
 
 ## Hub server
 
 The optional server provides discovery and relay for compatible clients. LAN play can use direct discovery; direct hosts need a reachable configured TCP/UDP port (default 39500). Internet clients configure the same `[Multiplayer] Server` and optional `Key`.
+
+Link protocol 4 interoperates with upstream protocol 3 and 4 clients. Session codes and mutual friends use a protocol 4 hub server. Find session codes, friend requests and the friends list on the Network page. The friend identity and list live alongside `save_0`. Enhanced's older protocol 2 clients can keep using a separate server pool with one another.
 
 ```sh
 cd server

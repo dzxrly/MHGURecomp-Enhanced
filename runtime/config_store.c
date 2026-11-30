@@ -130,6 +130,7 @@ static float get_float(SDL_AtomicInt *slot) {
 }
 static SDL_AtomicInt live_ldn_port = {39500}, live_sync_small_monsters;
 static SDL_AtomicInt live_village, live_bonus, live_urgent, live_menu_chord, live_loading;
+static SDL_AtomicInt live_deviant, live_lagcomp, live_friend_requests, live_friend_online, live_friend_hub;
 static SDL_SpinLock live_hp_lock;
 static HpScale live_hp;
 static char live_ldn_join[sizeof saved.ldn_join];
@@ -175,6 +176,13 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->village_in_hub != saved.village_in_hub) SDL_SetAtomicInt(&live_village, c->village_in_hub);
     if (all || c->bonus_content != saved.bonus_content) SDL_SetAtomicInt(&live_bonus, c->bonus_content);
     if (all || c->share_urgent != saved.share_urgent) SDL_SetAtomicInt(&live_urgent, c->share_urgent);
+    if (all || c->share_deviant != saved.share_deviant) SDL_SetAtomicInt(&live_deviant, c->share_deviant);
+    if (all || c->lag_compensation != saved.lag_compensation) SDL_SetAtomicInt(&live_lagcomp, c->lag_compensation);
+    if (all || c->ldn_friend_requests != saved.ldn_friend_requests) SDL_SetAtomicInt(&live_friend_requests, c->ldn_friend_requests);
+    if (all || c->ldn_friend_online_notices != saved.ldn_friend_online_notices)
+        SDL_SetAtomicInt(&live_friend_online, c->ldn_friend_online_notices);
+    if (all || c->ldn_friend_hub_notices != saved.ldn_friend_hub_notices)
+        SDL_SetAtomicInt(&live_friend_hub, c->ldn_friend_hub_notices);
     if (all || c->menu_chord != saved.menu_chord) SDL_SetAtomicInt(&live_menu_chord, c->menu_chord);
     if (all || c->loading_indicator != saved.loading_indicator) SDL_SetAtomicInt(&live_loading, c->loading_indicator);
     if (all || memcmp(&c->hp, &saved.hp, sizeof c->hp)) {
@@ -258,6 +266,11 @@ bool config_live_sync_small_monsters(void) { return SDL_GetAtomicInt(&live_sync_
 bool config_live_village_in_hub(void) { return SDL_GetAtomicInt(&live_village); }
 bool config_live_bonus_content(void) { return SDL_GetAtomicInt(&live_bonus); }
 bool config_live_share_urgent(void) { return SDL_GetAtomicInt(&live_urgent); }
+bool config_live_share_deviant(void) { return SDL_GetAtomicInt(&live_deviant); }
+bool config_live_lag_compensation(void) { return SDL_GetAtomicInt(&live_lagcomp); }
+bool config_live_friend_requests(void) { return SDL_GetAtomicInt(&live_friend_requests); }
+bool config_live_friend_online_notices(void) { return SDL_GetAtomicInt(&live_friend_online); }
+bool config_live_friend_hub_notices(void) { return SDL_GetAtomicInt(&live_friend_hub); }
 bool config_menu_chord(void) { return SDL_GetAtomicInt(&live_menu_chord); }
 bool config_loading_indicator(void) { return SDL_GetAtomicInt(&live_loading); }
 void config_live_ldn_join(char *out, size_t size) {
@@ -316,7 +329,7 @@ bool config_validate(const Config *c, char *error, size_t size) {
         for (int j = 0; j < i; j++)
             if (c->hp.quest[j].quest == c->hp.quest[i].quest) return fail(error, size, "Duplicate quest ID.");
         for (int j = 0; j < 4; j++)
-            if (!factor_valid(c->hp.quest[i].scale[j])) return fail(error, size, "Quest HP factors must be 0.05-20.");
+            if (!factor_valid(c->hp.quest[i].scale[j])) return fail(error, size, "Quest HP factors must be 0.5-10.");
     }
     if (size) *error = 0;
     return true;

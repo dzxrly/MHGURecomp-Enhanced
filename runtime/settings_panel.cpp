@@ -303,6 +303,12 @@ bool equal(const Config &a, const Config &b) {
     SAME(ask_input);
     SAME(menu_chord);
     SAME(share_urgent);
+    SAME(share_deviant);
+    SAME(lag_compensation);
+    SAME(ldn_friend_requests);
+    SAME(ldn_friend_online_notices);
+    SAME(ldn_friend_hub_notices);
+    SAME(jit);
     SAME(loading_indicator);
     SAME(vsync);
     SAME(shader_prewarm);
@@ -648,6 +654,83 @@ void hub_check(std::vector<Row> &rows) {
     r.activate = []() { ldn_hub_check(s.draft.ldn_server, s.draft.ldn_key); };
     rows.push_back(std::move(r));
 }
+
+void network_friends(std::vector<Row> &rows) {
+    header(rows, "invite.header", tr("Session codes"));
+    char code[24];
+    if (ldn_session_code(code, sizeof code)) {
+        action(rows, "invite.copy", tr("Copy session code"), [value = std::string(code)]() {
+            SDL_SetClipboardText(value.c_str());
+        });
+        rows.back().value = code;
+    }
+    action(rows, "invite.join", tr("Join by code"), []() {
+        keyboard(tr("Join by code"), "", 24, [](const std::string &typed, std::string &error) {
+            if (ldn_join_code(typed.c_str(), s.draft.ldn_server)) return true;
+            error = tr("Enter a valid session code and enable a hub server.");
+            return false;
+        });
+    });
+
+    header(rows, "friends.header", tr("Friends"));
+    add_bool(rows, "friends.requests", tr("Friend requests"), &s.draft.ldn_friend_requests, ini("FriendRequests"));
+    add_bool(rows, "friends.online", tr("Friend online notices"), &s.draft.ldn_friend_online_notices, ini("FriendOnlineNotices"));
+    add_bool(rows, "friends.hosting", tr("Friend hub notices"), &s.draft.ldn_friend_hub_notices, ini("FriendHubNotices"));
+    ldn_my_friend_code(code, sizeof code);
+    action(rows, "friends.copy", tr("Copy my friend code"), [value = std::string(code)]() {
+        SDL_SetClipboardText(value.c_str());
+    });
+    rows.back().value = code;
+    action(rows, "friends.add", tr("Add a friend"), []() {
+        keyboard(tr("Add a friend"), "", 64, [](const std::string &typed, std::string &error) {
+            if (const char *why = ldn_friend_add(typed.c_str())) { error = tr(why); return false; }
+            return true;
+        });
+    });
+
+    LdnRequest requests[LDN_FRIENDS_MAX];
+    int request_count = ldn_friend_requests(requests, LDN_FRIENDS_MAX);
+    for (int i = 0; i < request_count; ++i) {
+        std::string id = requests[i].code, name = *requests[i].name ? requests[i].name : requests[i].code;
+        action(rows, "friends.accept." + id, fmt("Accept friend request from %s", name.c_str()), [id]() {
+            ldn_friend_request_answer(id.c_str(), true);
+            focus("friends.add");
+        });
+        action(rows, "friends.reject." + id, fmt("Decline friend request from %s", name.c_str()), [id]() {
+            ldn_friend_request_answer(id.c_str(), false);
+            focus("friends.add");
+        });
+    }
+
+    LdnHunter hunters[LDN_FRIENDS_MAX];
+    int hunter_count = ldn_hub_hunters(hunters, LDN_FRIENDS_MAX);
+    for (int i = 0; i < hunter_count; ++i) {
+        if (hunters[i].state != LDN_HUNTER_ADD) continue;
+        std::string id = hunters[i].code, name = *hunters[i].name ? hunters[i].name : hunters[i].code;
+        action(rows, "friends.hunter." + id, fmt("Add %s as a friend", name.c_str()), [id]() {
+            if (const char *why = ldn_friend_add(id.c_str())) s.error = tr(why);
+            focus("friends.add");
+        });
+    }
+
+    LdnFriend friends[LDN_FRIENDS_MAX];
+    int count = ldn_friends(friends, LDN_FRIENDS_MAX, nullptr);
+    for (int i = 0; i < count; ++i) {
+        const auto &f = friends[i];
+        std::string id = f.code, name = *f.name ? f.name : f.code;
+        if (*f.hub) {
+            action(rows, "friends.join." + id, fmt("Find %s's hub", name.c_str()), [join = std::string(f.hub)]() {
+                if (!ldn_join_code(join.c_str(), s.draft.ldn_server)) s.error = tr("Enable a hub server to join by code.");
+            });
+        }
+        action(rows, "friends.remove." + id, fmt("Remove %s", name.c_str()), [id]() {
+            ldn_friend_remove(id.c_str());
+            focus("friends.add");
+        });
+        rows.back().value = tr(f.state == LDN_FRIEND_HOSTING ? "Hosting" : f.state == LDN_FRIEND_IN_HUB ? "In a hub" :
+                               f.state == LDN_FRIEND_ONLINE ? "Online" : f.state == LDN_FRIEND_OFFLINE ? "Offline" : "Unknown");
+    }
+}
 // The key that opens a line of chat; red when the keyboard controls already use it (keymap.h)
 void chat_key_row(std::vector<Row> &rows) {
     Row r;
@@ -729,10 +812,16 @@ void reset_section() {
         SDL_strlcpy(c.ldn_key, f.ldn_key, sizeof c.ldn_key);
         c.sync_small_monsters = f.sync_small_monsters;
         c.share_urgent = f.share_urgent;
+        c.share_deviant = f.share_deviant;
+        c.lag_compensation = f.lag_compensation;
+        c.ldn_friend_requests = f.ldn_friend_requests;
+        c.ldn_friend_online_notices = f.ldn_friend_online_notices;
+        c.ldn_friend_hub_notices = f.ldn_friend_hub_notices;
         c.village_in_hub = f.village_in_hub;
         break;
     case 4:
         c.hp = f.hp;
+        c.jit = f.jit;
         quest_keys();
         break;
     case MODS_PAGE:
@@ -1335,18 +1424,28 @@ std::vector<Row> main_rows() {
         text(r, "key", "Matchmaking key", c.ldn_key, sizeof c.ldn_key, *c.ldn_key ? c.ldn_key : tr("Public"), ini("Key"));
         hub_check(r);
         add_bool(r, "sync", "Sync small monsters", &c.sync_small_monsters, ini("SyncSmallMonsters"));
+        add_bool(r, "lagcomp", tr("Lag compensation"), &c.lag_compensation, ini("LagCompensation"));
         add_bool(r, "urgent", tr("Share Urgent quest progress"), &c.share_urgent, ini("ShareUrgentCredit"));
+        add_bool(r, "deviant", tr("Share Deviant quest progress"), &c.share_deviant, ini("ShareDeviantCredit"));
         add_bool(r, "village", "Village quests in Hub", &c.village_in_hub, ini("VillageQuestsInHub"));
+        network_friends(r);
         break;
     case 4: {
         const char *per_quest =
             tr("HP multipliers for single quests, by their quest ID: in those quests they are used instead of the ones above.");
         header(r, "hp.header", tr("Monster HP Scaling"));
+        action(r, "hp.original", tr("Original"), []() { std::fill_n(s.draft.hp.scale, 4, 1.0f); });
+        action(r, "hp.rebalanced", tr("Rebalanced"), []() {
+            const float factors[4] = {0.74f, 1.0f, 1.26f, 1.48f};
+            std::copy_n(factors, 4, s.draft.hp.scale);
+        });
+        r.back().help = tr("Use the original two-hunter HP and scale it for one, three and four hunters.");
         for (int i = 0; i < 4; i++)
             number(r, "hp." + std::to_string(i), std::to_string(i + 1) + " " + tr(i == 0 ? "Hunter" : "Hunters"), &c.hp.scale[i],
                    lo("1Player"), hi("1Player"), .05f, ini("1Player"));
         number(r, "hp.village", tr("Village quests in Hub"), &c.hp.village, lo("HubHP"), hi("HubHP"), .05f,
                ini("HubHP"));
+        add_bool(r, "jit", tr("JIT (Experimental)"), &c.jit, ini("JIT"));
         action(r, "hp.advanced", tr("Per-quest overrides"), []() { s.advanced = !s.advanced; });
         r.back().help = per_quest;
         if (s.advanced) {

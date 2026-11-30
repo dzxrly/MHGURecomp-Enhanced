@@ -142,6 +142,23 @@ PATCHES = {
         0xE3A01001,
         "{ extern void backend_photo_requested(void); backend_photo_requested(); c->r[1] = 1; }",
     ),
+    # An empty replacement that also fails the equipment check would recurse without end. Leave the piece off,
+    # or put on a Great Sword when it is a hunter's weapon (runtime/hle/equipcheck.c).
+    ("main", 0x46E998): (
+        0xE28D6004,
+        "{ extern int equipcheck_swap(Cpu *); int k = equipcheck_swap(c); "
+        "if (k == 1) goto L_46ea80; if (k == 2) goto L_46e9ec; c->r[6] = c->r[13] + 0x4u; }",
+    ),
+    # A weapon class without a factory entry uses the Great Sword's quest object.
+    ("main", 0x475AFC): (
+        0xE5D804D4,
+        "{ extern uint32_t equipcheck_class(uint32_t); c->r[0] = equipcheck_class(c->r[8]); }",
+    ),
+    # Keep the unknown class visible as a red X in the Hub player list after replacing the equipped weapon.
+    ("main", 0x80DFB8): (
+        0xE5D904D4,
+        "{ extern uint32_t equipcheck_panel_class(uint32_t); c->r[0] = equipcheck_panel_class(c->r[9]); }",
+    ),
 }
 
 # Monster jump physics (runtime/hle/emjump.c): the stores of `pos += vel; vel += acc; acc.y += -0.2`, done once per

@@ -27,6 +27,8 @@ int mods_romfs_layers(const char **out, int max);  // host folders to layer over
 const char *mods_keyboard_mouse_prompt_pack(void);  // selected Auto layer's private atlas pack, or NULL
 void mods_patch_module(struct Module *m, const uint8_t build_id[32]);  // exefs patches for a loaded module
 void mods_patch_code(void);  // then the patches of main's and sdk's code: once the dispatch tables are set up
+bool mods_jump_note(uint32_t pc, char *buf, size_t n);  // name the mod whose jump targets an address outside code
+bool mods_code_word(uint32_t pc, uint32_t *word);  // retarget a mod's unchanged jump into a moved subsdk
 // The mods' exefs/<name> (a subsdk): its path in path, and the mod's name (the last mod that has one); NULL: none.
 // skip: a file to pass over (and its mod's name), else NULL.
 const char *mods_exefs_file(const char *name, char *path, size_t n, bool (*skip)(const char *path, const char *mod));
@@ -35,6 +37,9 @@ void hpscale_init(void);  // large monster HP by the number of hunters (runtime/
 bool hpscale_village_from_hub(uint32_t quest);
 void villagehub_init(void);  // Village quests at the Hub / Pub counter (runtime/hle/villagehub.c)
 void hatestep_init(void);
+void shellstep_init(void);
+void atkstep_init(void);
+void hitsync_init(void);
 void urgentcredit_init(void);
 void dummy_init(void);
 void partsync_init(void);

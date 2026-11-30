@@ -2,7 +2,10 @@
 // front of the hunter, wherever the hunter faces, in the hunter's area, with its motion stopped, and every hit on it takes 1 HP, so
 // it lasts. Each hit is logged with the damage it would have done: for testing attacks without chasing a monster. MHGU_DUMMY=<n>,
 // n > 1: its distance in cm instead of 240 (at 350 some attacks don't reach a Volvidon). A good target: quest 404, a Volvidon.
+// For comparing Pierce shots, MHGU_DUMMY_FACE=1 faces the monster towards the hunter, MHGU_DUMMY_SCALE fixes its scale,
+// and MHGU_DUMMY_AIM fixes the hunter's aim pitch.
 // Hooked: the collision manager's update (just before hits are decided) and the monster's HP damage.
+#include <math.h>
 #include <stdlib.h>
 
 #include "../hle.h"
@@ -21,6 +24,9 @@
 
 static float g_dist = 240.0f;
 static uint32_t g_dummy;  // the monster held, 0 none
+static uint32_t g_updates;
+static float g_scale, g_aim;
+static bool g_face, g_aim_set;
 
 static uint32_t local_player(void) {
     uint32_t gc = LD32(G_GAMECONTROL), sp = LD32(G_SPLAYER);
@@ -37,6 +43,13 @@ static void hold(Cpu *c) {
         if (info && LD16(info + 0x1b6) < 10000) en = e;
     }
     if (!en) return;
+    static uint32_t logged;
+    if (logged != en) {
+        logged = en;
+        LOG("[dummy] holding %08x: scale %.4f %.4f %.4f\n", en, (double)LDF(en + 0x60), (double)LDF(en + 0x64), (double)LDF(en + 0x68));
+    }
+    if (g_scale > 0) STF(en + 0x60, g_scale), STF(en + 0x64, g_scale), STF(en + 0x68, g_scale);
+    if (g_aim_set) STF(pl + 0x14b8, g_aim), STF(pl + 0x14bc, g_aim);
     float qx = LDF(pl + OBJ_ROT), qy = LDF(pl + OBJ_ROT + 4), qz = LDF(pl + OBJ_ROT + 8), qw = LDF(pl + OBJ_ROT + 12);
     float fx = 2 * (qx * qz + qw * qy), fz = 1 - 2 * (qx * qx + qy * qy);  // the hunter's forward, in the ground plane
     uint32_t pos = LD32(en + EN_INFO) + 0x40;
@@ -44,6 +57,10 @@ static void hold(Cpu *c) {
     STF(pos + 4, LDF(pl + OBJ_POS + 4));
     STF(pos + 8, LDF(pl + OBJ_POS + 8) + fz * g_dist);
     ST8(en + OBJ_ZONE, LD8(pl + OBJ_ZONE));
+    if (g_face) {  // status +0x54: monster heading, 65536 units per turn
+        float turn = (atan2f(fx, fz) + 3.14159265f) / 6.28318531f;
+        ST32(pos + 0x14, (uint32_t)(int32_t)(turn * 65536.0f) & 0xffffu);
+    }
     uint32_t saved[16];
     float s0 = c->v.f[0];
     for (int i = 0; i < 16; i++) saved[i] = c->r[i];
@@ -90,6 +107,7 @@ static void summon_once(void) {
 }
 
 static void collision(Cpu *c) {
+    g_updates++;
     if (g_summon > 0) {
         uint32_t pl = local_player();
         if (pl) ST16(pl + 0x13d6, 5000), ST16(pl + 0x13da, 5000);  // (the hunter's HP and its red part, above any one hit: it lasts as long as the test)
@@ -109,7 +127,10 @@ static void collision(Cpu *c) {
 
 static void damage(Cpu *c) {
     if (c->r[0] == g_dummy) {
-        LOG("[dummy] hit: part %u, damage %d, kind %u\n", c->r[1], (int)c->r[2], c->r[3]);
+        uint32_t pl = local_player();
+        LOG("[dummy] hit: part %u, damage %d, kind %u, update %u, %.1f ms, aim %.2f, scale %.3f\n",
+            c->r[1], (int)c->r[2], c->r[3], g_updates, (double)(plat_now_ns() / 100000ull) / 10.0,
+            pl ? (double)LDF(pl + 0x14b8) : 0.0, (double)LDF(g_dummy + 0x60));
         c->r[2] = 1;
     }
     fnhook_call_original(c, FN_EN_DAMAGE);
@@ -125,6 +146,13 @@ void dummy_init(void) {
     e = getenv("MHGU_DUMMY");
     if (!e || !*e || !atoi(e)) return;
     if (atoi(e) > 1) g_dist = (float)atoi(e);
+    e = getenv("MHGU_DUMMY_FACE");
+    g_face = e && atoi(e);
+    e = getenv("MHGU_DUMMY_SCALE");
+    g_scale = e ? strtof(e, NULL) : 0;
+    e = getenv("MHGU_DUMMY_AIM");
+    g_aim_set = e && *e;
+    if (g_aim_set) g_aim = strtof(e, NULL);
     fnhook_set(FN_COLLISION, hle_register("dummy:collision", collision));
     fnhook_set(FN_EN_DAMAGE, hle_register("dummy:damage", damage));
     LOG("[dummy] the zone's large monster stands %.0f cm in front of the hunter, outside the camp\n", (double)g_dist);

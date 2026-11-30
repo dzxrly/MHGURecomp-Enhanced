@@ -254,7 +254,7 @@ test-cheats:
 
 test-interpreter:
 	@mkdir -p $(O)/settings-test
-	$(CC) $(RTFLAGS) tests/test_interpreter.c runtime/interp.c runtime/simd_int.c runtime/neon.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_interpreter.c runtime/interp.c runtime/jit_mem.c runtime/simd_int.c runtime/neon.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
 
 test-settings:

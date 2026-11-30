@@ -6,6 +6,7 @@
 #include "settings_input.h"
 #include "modorder.h"
 #include "item_box.h"
+#include "net/net.h"
 #include "imgui_internal.h"
 #include <cassert>
 #include <cstdio>
@@ -25,6 +26,15 @@ extern "C" void ui_request_action(bool restart) { requested = restart ? 2 : 1; }
 extern "C" bool ui_action_failed(void) { return false; }
 extern "C" int ldn_hub_status(const char *, const char *, int *, int *) { return 0; }
 extern "C" void ldn_hub_check(const char *, const char *) {}
+extern "C" bool ldn_session_code(char *, size_t) { return false; }
+extern "C" bool ldn_join_code(const char *, const char *) { return false; }
+extern "C" void ldn_my_friend_code(char *out, size_t) { *out = 0; }
+extern "C" const char *ldn_friend_add(const char *) { return nullptr; }
+extern "C" int ldn_friend_requests(LdnRequest *, int) { return 0; }
+extern "C" void ldn_friend_request_answer(const char *, bool) {}
+extern "C" int ldn_hub_hunters(LdnHunter *, int) { return 0; }
+extern "C" int ldn_friends(LdnFriend *, int, int *) { return 0; }
+extern "C" void ldn_friend_remove(const char *) {}
 // (cheats.c: two cheats, a master code and one that can be turned off)
 static bool cheat_on[2] = {true, true};
 extern "C" int cheats_count(void) { return 2; }
@@ -119,10 +129,13 @@ static void down(int n = 1) {
     while (n--)
         press(ImGuiKey_GamepadDpadDown);
 }
-static void graphics_row(const char *name) {
+static void down_to(const char *name, int line = __builtin_LINE()) {
+    for (int i = 0; i < 60 && ImGui::GetCurrentContext()->NavId != id(name); i++) down();
+    selected(name, line);
+}
+static void graphics_row(const char *name, int line = __builtin_LINE()) {
     press(ImGuiKey_Home);
-    for (int i=0; i<60 && ImGui::GetCurrentContext()->NavId!=id(name); i++) down();
-    selected(name);
+    down_to(name, line);
 }
 static void tab() { press(ImGuiKey_GamepadR1); }
 static void back() { press(ImGuiKey_GamepadFaceRight); }
@@ -320,7 +333,20 @@ int main() {
     selected("face");
     tab();
     tab();
-    selected("hp.0");
+    down_to("hp.rebalanced");
+    confirm();
+    assert(settings_panel_dirty());
+    press(ImGuiKey_GamepadFaceUp);
+    const float rebalanced[] = {0.74f, 1.0f, 1.26f, 1.48f};
+    for (int i = 0; i < 4; i++) assert(config_editable().hp.scale[i] == rebalanced[i]);
+    press(ImGuiKey_Home);
+    down_to("hp.original");
+    confirm();
+    assert(settings_panel_dirty());
+    press(ImGuiKey_GamepadFaceUp);
+    for (float factor : config_editable().hp.scale) assert(factor == 1.0f);
+    press(ImGuiKey_Home);
+    down_to("hp.0");
     tab();
     selected("mod.Aaa");
     // The Mods tab: the conflict scan runs on another thread; Aaa and Bbb both replace a.bin
@@ -586,8 +612,7 @@ int main() {
     press(ImGuiKey_GamepadL1);
     press(ImGuiKey_GamepadL1);
     press(ImGuiKey_GamepadL1);
-    selected("hp.0");
-    down(5);
+    down_to("hp.advanced");
     confirm();
     idle();
     assert(w->Pos.y == top);
@@ -604,6 +629,7 @@ int main() {
     selected("hp.add");
     assert(!settings_panel_dirty());
     press(ImGuiKey_Home);
+    down_to("hp.0");
     press(ImGuiKey_GamepadDpadRight);
     press(ImGuiKey_End);
     selected("reset");

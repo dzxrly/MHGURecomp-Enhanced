@@ -2,9 +2,9 @@
 reference) and as lifted C (tools/test_harness.c) from the same random register / memory state, and every
 register, flag, VFP register and the scratch memory are compared.
 
-Usage: test_lift.py <nso> <base> [--tests N] [--vectors K] [--seed S] [--only REGEX] [--interp | --interp-ops]
+Usage: test_lift.py <nso> <base> [--tests N] [--vectors K] [--seed S] [--only REGEX] [--interp | --interp-ops | --jit]
 --interp runs the same instructions through the interpreter (runtime/interp.c) instead; --interp-ops through the
-pre-decoded ops its runs use (interp_exec_op).
+pre-decoded ops its runs use (interp_exec_op), and --jit through the x86-64 translations (interp_exec_jit).
 Needs clang on PATH (MSYS2 UCRT64). Exit status 0 when everything matches.
 """
 
@@ -201,9 +201,18 @@ def main():
         action="store_true",
         help="test the interpreter's pre-decoded ops",
     )
+    ap.add_argument(
+        "--jit", action="store_true", help="test the interpreter's x86-64 JIT"
+    )
     args = ap.parse_args()
     interp_fn = (
-        "interp_exec_op" if args.interp_ops else "interp_exec" if args.interp else None
+        "interp_exec_jit"
+        if args.jit
+        else (
+            "interp_exec_op"
+            if args.interp_ops
+            else "interp_exec" if args.interp else None
+        )
     )
     rng = random.Random(args.seed)
 
@@ -291,9 +300,16 @@ def main():
         os.path.join(work, "tests.c"),
         os.path.join(ROOT, "runtime", "simd_int.c"),
         os.path.join(ROOT, "runtime", "neon.c"),
-    ] + ([os.path.join(ROOT, "runtime", "interp.c")] if interp_fn else [])
-    if interp_fn and os.name == "nt":
-        cmd += ["-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic"]
+    ]
+    if interp_fn:
+        cmd += [
+            os.path.join(ROOT, "runtime", file) for file in ("interp.c", "jit_mem.c")
+        ]
+        cmd += (
+            ["-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic"]
+            if os.name == "nt"
+            else ["-pthread", "-lm"]
+        )
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         print(r.stderr[:6000], file=sys.stderr)
