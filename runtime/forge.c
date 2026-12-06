@@ -35,11 +35,11 @@
 #include "item_box.h"
 #include "mods.h"
 #include "overlay.h"
+#include "romfs.h"
 
 #define FORGE_MAJOR 2
 #define FORGE_MINOR 0
 #define FORGE_PATCH 0
-#define FORGE_VERSION_STRING "2.0.0"
 
 // Main module offsets (from its text) Forge uses, MHGU 1.4.0
 #define OFF_APP_RUN     0xB8692Cu  // sApp::run
@@ -1374,6 +1374,11 @@ static void app_run(Cpu *c) {
             continue;
         }
         (void)patch;
+        if (romfs_native_partials() && !strcmp(gstr(p->param + 6), "Partial Archives")) {
+            LOG("[forge] plugin %s (Partial Archives) skipped: RomFS applies its archives\n", p->name);
+            p->active = false;
+            continue;
+        }
         if (p->on_init) {
             flog(0, "Initializing plugin app:/nativeNX/plugins/%s", p->name);
             gcall(c, p->on_init, 0, 0, 0, 0);

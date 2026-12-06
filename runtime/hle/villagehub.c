@@ -165,6 +165,8 @@ static void quest_lookup(Cpu *c) {
         said = q;
         return;
     }
+    // The list job can still be loading quests after the menu's wait expires. It owns the list until it finishes.
+    if (!call1(c, FN_LIST_DONE, sel)) return;
     uint32_t list = LD32(sel + SEL_LIST), n = LD32(sel + SEL_COUNT), mgr = LD32(G_RESOURCES);
     if (!list || n >= LIST_MAX || !mgr) return;
     snprintf((char *)G2H(g_path), 64, "loc\\quest\\questData\\questData_%07u", q);

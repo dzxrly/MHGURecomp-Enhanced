@@ -283,7 +283,7 @@ static bool copy_over(const char *src, const char *dst) {
     if (in < 0) return false;
     int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
     if (out < 0) { close(in); return false; }
-    static char buf[1 << 20];
+    char buf[64 * 1024];
     bool ok = true;
     for (int64_t off = 0;;) {
         ssize_t n = pread_full(in, buf, sizeof buf, off);
@@ -330,12 +330,53 @@ static bool fs_commit(HostFs *fs) {
                 continue;
             }
             unlink(com);
-        } else if (q->deleted && unlink(q->path)) {
-            LOG("[fs] commit: deleting %s: %s\n", q->path, strerror(errno));
+        }
+    }
+    // A rename can add a new destination and delete an existing source. Keep the source if any write failed.
+    if (ok) {
+        for (int i = 0; i < fs->npending; i++) {
+            Pending *q = &fs->pending[i];
+            if (!q->created && q->deleted && unlink(q->path)) {
+                LOG("[fs] commit: deleting %s: %s\n", q->path, strerror(errno));
+                ok = false;
+            }
         }
     }
     fs->npending = 0;
     return ok;
+}
+
+// Save files created before Commit exist at the journal path. Apply their rename within the same journal.
+static uint32_t journal_rename(HostFs *fs, const char *from, const char *to) {
+    Pending *src = pending(fs, from), *dst = pending(fs, to);
+    struct stat sb;
+    bool from_real = !stat(from, &sb) && !S_ISDIR(sb.st_mode);
+    bool to_exists = !stat(to, &sb);
+    if (!(src && src->created) && (!from_real || (src && src->deleted))) return FS_PATH_NOT_FOUND;
+    if ((dst && dst->created) || (to_exists && !(dst && dst->deleted))) return FS_PATH_EXISTS;
+    if (fs->npending + !src + !dst > MAX_PENDING) {
+        LOG("[fs] %s: too many changes before a commit\n", to);
+        return MAKE_RESULT(2, 4000);
+    }
+
+    char from_tmp[1200], to_tmp[1200];
+    tmp_path(from, TMP_EXT, from_tmp, sizeof from_tmp);
+    tmp_path(to, TMP_EXT, to_tmp, sizeof to_tmp);
+    bool staged = src && src->created;
+    if (staged ? rename(from_tmp, to_tmp) != 0 : !copy_over(from, to_tmp)) {
+        int error = errno;
+        if (!staged) unlink(to_tmp);
+        LOG("[fs] renaming %s to %s: %s\n", from, to, strerror(error));
+        errno = error;
+        return errno_result();
+    }
+
+    src = pending_add(fs, from);
+    dst = pending_add(fs, to);
+    src->created = false;
+    src->deleted = from_real;
+    dst->created = true;
+    return 0;
 }
 
 // Unmounted without a commit (or a commit that stopped): what was never committed goes away.
@@ -528,9 +569,10 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     case 2: if (mkdir(p, 0755)) resp->result = errno_result(); break;
     case 3: if (rmdir(p)) resp->result = errno_result(); break;
     case 4: if (rm_rf(p, false)) resp->result = errno_result(); break;
-    case 5: case 6:
+    case 5: case 6:  // RenameFile, RenameDirectory
         host_path(fs, in_path(req, 1), p2, sizeof p2);
-        if (rename(p, p2)) resp->result = errno_result();
+        if (fs->journal && req->cmd == 5) resp->result = journal_rename(fs, p, p2);
+        else if (rename(p, p2)) resp->result = errno_result();
         break;
     case 7: {  // GetEntryType
         if (q && (q->created || q->deleted)) {

@@ -734,13 +734,19 @@ static void mouse_update(int *rx, int *ry) {
 // only its stop time moves).
 #define RUMBLE_STEP 0x0C00            // (of 0xFFFF: ~5%; the DualSense's motors take 8 bits)
 #define RUMBLE_CHANGE_NS 50000000ull
+#define RUMBLE_STALE_NS 250000000ull  // the game sends a new value every 5 ms while the vibration thread runs
 static void rumble_update(void) {
     static uint32_t sent, peak, sends;
     static uint64_t sent_ns, on_ns;
     static SDL_Gamepad *sent_pad;
     static bool wireless;
+    uint64_t updated = input_rumble_ns();
     uint32_t v = input_rumble();
     uint64_t now = plat_now_ns();
+    if (v && now - updated >= RUMBLE_STALE_NS) {
+        if (on_ns) LOG("[input] rumble: the game stopped sending, motors off\n");
+        v = 0;
+    }
     if (v && !on_ns) on_ns = now, peak = 0, sends = 0;  // (the log: each rumble's length, strongest motor values, reports)
     if (v) peak = ((v >> 16) > (peak >> 16) ? v & 0xFFFF0000u : peak & 0xFFFF0000u) | ((v & 0xFFFF) > (peak & 0xFFFF) ? v & 0xFFFF : peak & 0xFFFF);
     if (!v && on_ns) {

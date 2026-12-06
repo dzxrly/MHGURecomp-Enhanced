@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define FORGE_VERSION_STRING "2.0.0"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -7,6 +7,7 @@
 
 // Builds the image from base_dir and the given overlay folders (later ones win; files they add are added).
 bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays);
+bool romfs_native_partials(void);
 uint64_t romfs_size(void);
 // Reads image bytes [off, off+size) into dst. Returns the bytes read (short only past the end).
 uint64_t romfs_read(uint8_t *dst, uint64_t off, uint64_t size);

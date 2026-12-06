@@ -82,6 +82,25 @@ static Dir *scan(const char *path, const char *name, int depth) {
     return dir;
 }
 
+static void free_overlay(Dir *d) {
+    for (int i = 0; i < d->ndirs; i++) free_overlay(d->dirs[i]);
+    for (int i = 0; i < d->nfiles; i++) {
+        File *f = d->files[i];
+        free(f->name);
+        free(f->path);
+        free(f);
+    }
+    free(d->dirs);
+    free(d->files);
+    free(d->name);
+    free(d);
+}
+
+bool romfs_native_partials(void) {
+    const char *mode = getenv("MHGU_FORGE_PARTIAL");
+    return !(mode && *mode == '1');
+}
+
 static bool is_arc(const char *name) {
     size_t len = strlen(name);
     return len > 4 && !strcasecmp(name + len - 4, ".arc");
@@ -142,17 +161,19 @@ static void check_overlay_arcs(const Dir *dst, const Dir *src) {
 
 // overlay `src` onto `dst`: its files replace or join dst's, its folders merge. Names match in any case (a mod's
 // nativenx/ is the game's nativeNX/: Windows doesn't tell them apart either); the game's own spelling stays.
-static int merge(Dir *dst, Dir *src) {
+static int merge(Dir *dst, const Dir *src, bool partial_only) {
     int changed = 0;
     for (int i = 0; i < src->nfiles; i++) {
-        File *f = src->files[i];
+        const File *f = src->files[i];
+        bool archive = is_arc(f->name);
+        if (partial_only && !archive) continue;
         int k = 0;
         while (k < dst->nfiles && strcasecmp(dst->files[k]->name, f->name)) k++;
         if (k < dst->nfiles) {
             File *d = dst->files[k];
             char merged[1200];
             // (two mods' archives: both's changes. One with only some of the game's entries: those over the rest)
-            if (is_arc(f->name) && (d->orig || (f->partial ? f->partial == 1 : arc_partial(d->path, f->path))) &&
+            if (archive && (partial_only || d->orig || (f->partial ? f->partial == 1 : arc_partial(d->path, f->path))) &&
                 arc_merge(d->orig ? d->orig : d->path, d->path, f->path, merged, sizeof merged)) {
                 struct stat st;
                 if (!stat(merged, &st)) {
@@ -164,11 +185,16 @@ static int merge(Dir *dst, Dir *src) {
                     continue;
                 }
             }
+            if (partial_only) {
+                LOG("[mods] %s could not be merged over %s: left out\n", f->path, d->path);
+                continue;
+            }
             if (!d->orig) d->orig = strdup(d->path);
             free(d->path);
             d->path = strdup(f->path);
             d->size = f->size;
         } else {
+            if (partial_only) continue;
             File *n = calloc(1, sizeof *n);
             n->name = strdup(f->name), n->path = strdup(f->path), n->size = f->size;
             add_file(dst, n);
@@ -180,13 +206,24 @@ static int merge(Dir *dst, Dir *src) {
         int k = 0;
         while (k < dst->ndirs && strcasecmp(dst->dirs[k]->name, s->name)) k++;
         if (k == dst->ndirs) {
+            if (partial_only) continue;
             Dir *n = calloc(1, sizeof *n);
             n->name = strdup(s->name);
             add_dir(dst, n);
         }
-        changed += merge(dst->dirs[k], s);
+        changed += merge(dst->dirs[k], s, partial_only);
     }
     return changed;
+}
+
+static Dir *find_dir(const Dir *d, const char *name) {
+    for (int i = 0; d && i < d->ndirs; i++)
+        if (!strcasecmp(d->dirs[i]->name, name)) return d->dirs[i];
+    return NULL;
+}
+
+static int by_name_dir_nocase(const void *a, const void *b) {
+    return strcasecmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name);
 }
 
 static void sort_tree(Dir *d) {
@@ -262,9 +299,31 @@ bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays
     for (int i = 0; i < noverlays; i++) {
         Dir *o = scan(overlays[i], "", 0);
         if (!o) continue;
+        Dir *mod_native = find_dir(o, "nativeNX");
+        Dir *partial = romfs_native_partials() ? find_dir(mod_native, "partial") : NULL;
+        if (partial) {
+            for (int j = 0; j < mod_native->ndirs; j++) {
+                if (mod_native->dirs[j] != partial) continue;
+                memmove(mod_native->dirs + j, mod_native->dirs + j + 1,
+                        (size_t)(--mod_native->ndirs - j) * sizeof *mod_native->dirs);
+                break;
+            }
+        }
         check_overlay_arcs(root, o);
-        int n = merge(root, o);
+        int n = merge(root, o, false);
         LOG("[romfs] mod %s: %d files\n", overlays[i], n);
+        if (partial) {
+            // After this mod's regular overlay, apply nativeNX/partial/<group>/ in case-insensitive name order.
+            Dir *target = find_dir(root, "nativeNX");
+            if (partial->ndirs) qsort(partial->dirs, partial->ndirs, sizeof *partial->dirs, by_name_dir_nocase);
+            for (int j = 0; j < partial->ndirs; j++) {
+                Dir *group = partial->dirs[j];
+                int merged = merge(target, group, true);
+                LOG("[romfs] mod %s: nativeNX/partial/%s: %d archive(s) merged\n", overlays[i], group->name, merged);
+            }
+            free_overlay(partial);
+        }
+        free_overlay(o);
     }
     sort_tree(root);
     Lists l = {0};

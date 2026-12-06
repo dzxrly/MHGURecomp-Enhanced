@@ -15,6 +15,8 @@ void rt_fatal_trace(void) { abort(); }
 uint32_t kernel_heap_size(void) { return 0; }
 uint8_t g_fnhook[0x03000000u >> 5];
 bool fnhook_entry_word(uint32_t pc, uint32_t *word) { (void)pc; (void)word; return false; }
+bool fnhook_diverts(uint32_t addr, uint32_t at) { (void)addr; (void)at; return false; }
+uint32_t dispatch_function_at(uint32_t addr, uint32_t *next) { (void)addr; *next = 0; return 0; }
 bool mods_code_word(uint32_t pc, uint32_t *word) { (void)pc; (void)word; return false; }
 uint64_t plat_now_ns(void) { return 0; }
 bool kernel_mapped(uint64_t addr, uint32_t size) { (void)addr; (void)size; return false; }
