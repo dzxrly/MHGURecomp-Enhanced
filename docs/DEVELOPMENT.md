@@ -35,7 +35,9 @@ MHGURecomp Enhanced is an independently versioned Windows edition of [MHGURecomp
 
 ### Windows toolchain
 
-Use MSYS2 UCRT64 with Clang, LLD, Make, Python, SDL3, shaderc, Vulkan headers/loader, VulkanMemoryAllocator, zlib and NASM. The default prepared game library requires AVX2/FMA.
+Use MSYS2 UCRT64 with Clang, LLD, Make, Python, SDL3, shaderc, Vulkan headers/loader, VulkanMemoryAllocator, zlib and NASM. The default Windows `mhgugame.dll` is built with `-O2 -march=x86-64-v2` and requires SSE4.2 and POPCNT. Set `GENARCH=-march=x86-64-v3` to build for AVX2 and FMA. `--check-gamelib` loads the DLL and checks its reported CPU requirements and `GAMELIB_ID` against the host.
+
+On Windows, Switch 2 controllers over USB require an SDL3 build with HIDAPI and HIDAPI_LIBUSB enabled. If that SDL3 build loads libusb dynamically, place its matching `libusb-1.0.dll` beside `SDL3.dll`. The standard build can continue to use the installed SDL3.
 
 ```sh
 pacman -S --needed make git diffutils xz \
@@ -93,7 +95,7 @@ The default build compiles a minimal pinned FFmpeg 9.0.2 with MP4/MOV demuxing, 
 
 `VERSION` contains the enhanced-edition semantic version, starting at `0.1.0`. `UPSTREAM_VERSION` identifies the stable MHGURecomp release corresponding to the selective integration. When a maintenance release includes validated upstream changes and the review covers a newer stable release, use that upstream release number. Record the actual adopted commits and deferred changes in the release notes. The prepared game library has its own compatibility check.
 
-Enhanced 0.3.10 corresponds to upstream stable 0.21.6. The review covers [1373663 through 2011885](https://github.com/morerokk/MHGURecomp/compare/1373663...2011885). It includes selected fixes for Forge settings saves (`931a691`), partial mod archives (`c0b3079`), hooks on interpreted code and Village quest loading (`f8d96a1`, `9feec74`), and stale controller vibration (`4520018`). See the release notes for the validation and deferred changes. The prepared game library uses the same interface and build flags as the refreshed 0.3.9 release.
+The current development build uses Enhanced version `0.3.10` and integrates upstream stable `0.21.7` plus eight later commits through `fc6f465`. The game library is regenerated from the upstream recompiler inputs at that revision. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for skipped and deferred changes.
 
 | Item | Format | Example |
 | --- | --- | --- |
@@ -147,6 +149,12 @@ Executable patches, subsdk modules, RomFS replacement, merged ARC resources and 
 All graphical settings are in `[Graphics]`. F1's Graphics page exposes the graphical controls except `NRRuntime`, which is an offline INI-only setting. Audio is separate. The unified anti-aliasing/upscaling selector maps to the existing `MSAA`, `FXAA`, `TemporalUpscaling` and `Upscaler` keys and displays only applicable parameters. `NeuralRendering` is independent. Existing accepted key aliases remain parser details; examples use the canonical schema.
 
 The renderer separates the scene from the HUD. Shared preparation under `runtime/nvn/vulkan/temporal/` supplies standard-Z R32F depth and unjittered camera/object motion in render pixels. Temporal reconstruction uses jitter while a valid scene is active. NR alone and frame generation alone use no projection jitter. Scene changes, camera cuts and gaps reset temporal history. MSAA is disabled while temporal input preparation is active. FXAA is disabled when temporal reconstruction owns anti-aliasing.
+
+With temporal processing off and a native render height above 1080, the game allocates its screen-sized targets against a 1080-line baseline at the requested aspect ratio. Vulkan scales those targets and draws to the requested size. At 16:9 and 3840×2160, the guest uses 1920×1080 dimensions and the host renders 3840×2160. The startup log reports both sizes.
+
+### Native HDR
+
+`[HDR] HDR = On` prefers HDR10 with `HDRFormat = Auto` and can use scRGB on a compatible display. The renderer falls back to SDR if neither HDR format is available. While HDR is configured, F1 offers only non-temporal anti-aliasing methods and reports `Off (HDR)` for the current upscaler, Neural Rendering and frame generation. Turning HDR off restores the saved temporal settings. See [native HDR output](HDR.md) for display setup and the rendering path.
 
 ### Graphics runtime layout
 
@@ -258,6 +266,8 @@ F1 has nine pages: Graphics, Audio, Controls, Network, Misc, Mods, Cheats, Menu 
 
 Menu language supports the game's seven languages, with Game as the new default. Existing English/Spanish selections keep their meanings. The game thread publishes the actual game language for automatic UI selection; item names always follow that game language. Noto Sans CJK SC supplies missing glyphs alongside a custom Forge font and is included with its OFL license in releases.
 
+The game can load higher-resolution font atlases through RomFS overrides. `[Graphics] FixKerning` adjusts in-game glyph spacing, and `BoldText` applies the heavier text style. These settings affect game text. The F1 menu uses its own font.
+
 The live item box is separate from configuration persistence. It exposes item totals, including zero for valid unowned items, and distributes each applied total over stacks of at most 99 within unlocked capacity. The backend binds edits to the loaded character session and inventory revision, rejects loading/saving or stale edits before writing, and preserves obtained-history flags when a quantity falls to zero. The game's save process persists applied inventory changes. Search accepts current-language names or item IDs; the list is paged to bound layout work.
 
 Keyboard, mouse and controller hints follow active input. Directional/Tab navigation, numeric editing, dropdowns, explicit Save/Reset and dirty-discard behavior share the same row model. The help area stays pinned while long lists scroll. `MenuConfirm` configures the host menu independently of game/Forge mappings.
@@ -271,7 +281,7 @@ The Cheats page saves disabled entries in `cheats/_off.txt` and applies them at 
 Run the checks corresponding to the changed areas:
 
 ```sh
-make test-settings test-settings-panel test-settings-locale test-item-box test-cheats test-interpreter
+make test-settings test-settings-panel test-settings-locale test-item-box test-cheats test-interpreter test-engine-modules
 make test-camera-aspect test-hud-layout test-forge-draw-vertices
 make test-forge-canvas test-forge-overlay
 make test-keyboard-mouse test-keyboard-mouse-assets
@@ -303,6 +313,10 @@ With `LagCompensation` on, the attacking hunter can report melee, bow and bowgun
 The optional server provides discovery and relay for compatible clients. LAN play can use direct discovery; direct hosts need a reachable configured TCP/UDP port (default 39500). Internet clients configure the same `[Multiplayer] Server` and optional `Key`.
 
 Link protocol 4 interoperates with upstream protocol 3 and 4 clients. Session codes and mutual friends use a protocol 4 hub server. Find session codes, friend requests and the friends list on the Network page. The friend identity and list live alongside `save_0`. Enhanced's older protocol 2 clients can keep using a separate server pool with one another.
+
+Compatible hub clients try UDP hole punching to establish a direct peer connection and keep hub relay available when a direct route fails. Emulator Crossplay can join Ryujinx LDN sessions and ENet rooms used by the yuzu/suyu family. Configure the endpoints under `[Multiplayer]` with `RyuServers`, `RyuHost` or `RoomServer`, and restart after changing them. See the [server documentation](../server/README.md) for hosting and protocol details.
+
+`DiscordRichPresence` publishes current activity through the Discord desktop app. `DiscordShowHunter` controls whether the activity includes the hunter's name and rank. Both settings are in `[Multiplayer]`.
 
 ```sh
 cd server

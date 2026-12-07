@@ -213,7 +213,7 @@ static void cap_log(const char *how, uint32_t en, uint32_t info) {
 
 static void em_send(Cpu *c) {
     uint32_t en = c->r[0], info;
-    if (g_area >= 0 && ldn_net_up() && c->r[1] == 1 && is_zako(en, &info)) {
+    if (g_area >= 0 && ldn_net_up() && !ldn_crossplay() && c->r[1] == 1 && is_zako(en, &info)) {
         uint16_t id = LD16(info + INFO_ID);
         uint64_t now = plat_now_ns();
         pthread_mutex_lock(&g_area_mu);
@@ -365,7 +365,7 @@ static void latch_received(const void *data, uint32_t len) {
 // The forced action, on the bitten hunter's game: take the monster over before the request is made.
 static void em_force(Cpu *c) {
     uint32_t en = c->r[0], info;
-    if (g_area >= 0 && g_shared && is_zako(en, &info) && (LD32(info + INFO_FLAGS) & F_NET) && !LD8(en + EN_RUNS) &&
+    if (g_area >= 0 && g_shared && !ldn_crossplay() && is_zako(en, &info) && (LD32(info + INFO_FLAGS) & F_NET) && !LD8(en + EN_RUNS) &&
         LD8(en + EN_OWNER) != 0xff && LD8(en + EN_ACTION) != 0xb) {
         int me = my_slot();
         if (attached_to(info, player_of(LD32(G_SPLAYER), me))) {
@@ -502,7 +502,7 @@ void emsync_tick(void) {
     last = now;
     static int was = -1;  // last logged state
     uint32_t sen = LD32(G_SENEMY), spl = LD32(G_SPLAYER), mem = LD32(G_MEMBER);
-    bool on = config_live_sync_small_monsters(), up = ldn_net_up();
+    bool on = config_live_sync_small_monsters(), up = ldn_net_up() && !ldn_crossplay();
     if ((!on || !up) && g_area >= 0) {  // (turned off in the settings menu, or the link is gone: this zone's small monsters as the game runs them)
         int me = sane(mem) ? (int)LD32(mem + 0x30) : -1;
         for (int k = 0; sane(sen) && k < 10; k++) {
@@ -515,7 +515,8 @@ void emsync_tick(void) {
             Claim m = {CLAIM_MAGIC, (uint8_t)me, (uint8_t)g_area, 0};
             ldn_send_aux(&m, sizeof m);
         }
-        LOG("[emsync] %s: area %d's small monsters local (as the game does)\n", on ? "link down" : "SyncSmallMonsters off", g_area);
+        LOG("[emsync] %s: area %d's small monsters local (as the game does, %.1f s)\n",
+            on ? "native link down" : "SyncSmallMonsters off", g_area, rt_uptime());
         sent_area = -2, sent_claim = -1, was = -1;
     }
     if (!on || !up || !sane(sen) || !sane(spl) || !sane(mem)) {
@@ -564,8 +565,9 @@ void emsync_tick(void) {
     int state = !g_shared ? 0 : g_master ? 1 : other_claim ? 2 : 0;
     if (state != was || ENV("MHGU_LOG_EMSYNC")) {
         if (state != was)
-            LOG("[emsync] slot %d, area %d, %d player(s) here: small monsters %s\n", me, area, here,
-                state == 0 ? "local (as the game does)" : state == 1 ? "run here, sent to the others" : "follow their owner");
+            LOG("[emsync] slot %d, area %d, %d player(s) here: small monsters %s (%.1f s)\n", me, area, here,
+                state == 0 ? "local (as the game does)" : state == 1 ? "run here, sent to the others" : "follow their owner",
+                rt_uptime());
         was = state;
     }
     for (int k = 0; k < 10; k++) {
@@ -585,7 +587,7 @@ void emsync_tick(void) {
 // messages from that hunter's game only (none while it is ours).
 int emsync_filter(Cpu *c) {
     uint32_t info;
-    if (!is_zako(c->r[0], &info)) return 0;
+    if (ldn_crossplay() || !is_zako(c->r[0], &info)) return 0;
     bool cap = false, fresh = false;
     if (sane(c->r[2] & ~3u) && LD8(c->r[2] + 3) == 1) {
         uint16_t id = LD16(info + INFO_ID);

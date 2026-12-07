@@ -16,7 +16,11 @@
 #include "net/net.h"
 #include "hle.h"
 #include "kernel.h"
+#include "hle/chat.h"
+#include "hle/itembar.h"
+#include "net/discord.h"
 #include "mods.h"
+#include "romfs.h"
 #include "app_actions.h"
 #include "nvn/nvn.h"
 
@@ -50,8 +54,8 @@ static void rtld_init_main(Cpu *c) {  // (then the mods' subsdks, in the order r
 // Claim the guest window before anything else can map there.
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
     if (plat_reserve_guest(GUEST_BASE, GUEST_SPACE)) return;
-    fprintf(stderr, "FATAL: the guest address window at %llx is not free\n", GUEST_BASE);
-    exit(1);
+    LOG("FATAL: the guest address window at %llx is not free\n", GUEST_BASE);
+    rt_exit(EXIT_CRASH_RECOMP);
 }
 
 static void boot(const char *root) {
@@ -60,19 +64,29 @@ static void boot(const char *root) {
     snprintf(npdm_path, sizeof npdm_path, "%s/main.npdm", exefs);
 
     char why[512];
-    if (!gamelib_load(why, sizeof why)) FATAL("%s\n", why);
+    if (!gamelib_load(why, sizeof why)) {
+        rt_blame(EXIT_CANT_START);  // (the game's library is missing or doesn't fit this build)
+        FATAL("%s\n", why);
+    }
     loader_load(exefs);
     kernel_init();
     dispatch_init();
     mods_patch_code();  // (the mods' patches of the game's code: runtime/mods.c)
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
+    chat_init();
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
+    rewardbox_init();
+    itembar_init();
     hatestep_init();
+    emjump_init();
+    walkcycle_init();
+    fastload_init();
     shellstep_init();
     atkstep_init();
     urgentcredit_init();
     dummy_init();
+    netrate_init();
     hitsync_init();
     partsync_init();
     emsync_init();
@@ -85,8 +99,13 @@ static void boot(const char *root) {
     { void equipcheck_init(void); equipcheck_init(); }
     native_mouse_init();  // Switch GU keyboard/mouse angles and automatic weapon bindings
     keyboard_mouse_prompts_init();
+    { void textlayout_init(void); textlayout_init(); }
+    { void title_exit_init(void); title_exit_init(); }
+    { void texslots_init(void); texslots_init(); }
+    { void camtrace_init(void); camtrace_init(); }
     emtrace_init();  // (debug, MHGU_EMTRACE: runtime/hle/emtrace.c)
     kotrace_init();  // (debug, MHGU_KOTRACE: runtime/hle/kotrace.c)
+    discord_init();
     cheats_init();  // (cheat codes from cheats/: runtime/cheats.c)
 
     uint32_t stack_size = 0x100000;
@@ -157,18 +176,18 @@ int main(int argc, char **argv) {
     if (!rom_version_check(g_game_dir, why, sizeof why)) {
         fprintf(stderr, "%s\n", why);
         if (!check_only) plat_error_box(why);
-        return 1;
+        return EXIT_CANT_START;
     }
     char romfs[1600];
     snprintf(romfs, sizeof romfs, "%s/romfs", g_game_dir);
-    int nfiles = plat_count_files(romfs);
+    int nfiles = romfs_prescan(romfs);
     if (nfiles < 35000) {
         snprintf(why, sizeof why, "ROM compatibility warning: startup stopped. The merged Switch MHGU 1.4.0 "
                  "romfs is incomplete (%d files; expected approximately 35531). Export the base game with "
                  "the 1.4.0 update merged over it.\nFolder: %s", nfiles, romfs);
         fprintf(stderr, "%s\n", why);
         if (!check_only) plat_error_box(why);
-        return 1;
+        return EXIT_CANT_START;
     }
     LOG("[rom] Switch MHGU 1.4.0: main/sdk Build IDs and base resource fingerprints match; %d files\n", nfiles);
     if (check_only) return 0;
@@ -186,6 +205,14 @@ int main(int argc, char **argv) {
         }
         g_save_dir = save;
         LOG("[main] save folder (SaveLocation): %s\n", save);
+    }
+    if (*g_config.backup_location && !getenv("MHGU_BACKUP_DIR")) {
+        static char backup[1024];
+        if (!plat_use_folder(g_config.backup_location, backup, sizeof backup)) {
+            plat_error_box("Cannot use the configured backup folder. Check BackupLocation in mhgurecomp.ini.");
+            return EXIT_CANT_START;
+        }
+        g_backup_dir = backup;
     }
     ldn_friends_start();
     engine_modules_init(MHGU_VERSION);

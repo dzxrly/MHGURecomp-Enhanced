@@ -34,7 +34,7 @@ static bool trace;
 static double degrees_per_count = 0.04;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static double pending_x, pending_y, frame_x, frame_y;
-static double yaw_fraction, pitch_fraction;
+static double yaw_fraction, pitch_fraction, ballista_fraction;
 static uint64_t pending_at, frame_at;
 static bool frame_allowed;
 static int bow_buttons;  // low bits: 1 Type1 / 2 Type2; bit 2: game's R/ZR swap
@@ -148,7 +148,7 @@ static void input_frame(Cpu *c) {
     frame_at = now;
     pending_x = pending_y = 0;
     if (seen_generation != reset_generation) {
-        yaw_fraction = pitch_fraction = 0;
+        yaw_fraction = pitch_fraction = ballista_fraction = 0;
         seen_generation = reset_generation;
     }
     pthread_mutex_unlock(&lock);
@@ -251,12 +251,15 @@ static void aim(Cpu *c) {
     bool bowgun = mode == 0 && (vt == VT_HBG || vt == VT_LBG);
     bool bow = mode == 3 && vt == VT_BOW;
     bool ranged = (bowgun || bow) && c->r[3] == 1 && (LD8(player + 0x13cc) & 1) && ranged_aim_active(c, player);
+    bool ballista = mode == 2 && c->r[3] == 1 && (LD8(player + 0x13cc) & 1);
     bool angular = mode == 1 && c->r[3] == 1 && (LD8(player + 0x13cc) & 1);
     double dx = 0, dy = 0;
     int angular_pitch = 0;
-    if ((ranged || angular) && LDF(player + 0x1c) > 0 && take(&dx, &dy)) {
+    double ballista_delta = 0;
+    if (!ballista) ballista_fraction = 0;
+    if ((ranged || angular || ballista) && LDF(player + 0x1c) > 0 && take(&dx, &dy)) {
         double scale = mouse_scale(true);
-        unsigned flip = inversion(angular || (bowgun && LD8(player + 0x2716)) ? 0x66 : 0x68);
+        unsigned flip = inversion(angular || ballista || (bowgun && LD8(player + 0x2716)) ? 0x66 : 0x68);
         int yaw = angle_delta(flip & 2 ? dx : -dx, scale, &yaw_fraction);
         // Walking can replace 14a0 with camera-relative movement yaw (47f678).
         // Feeding that yaw back into a following Quick Aim camera adds the
@@ -268,8 +271,10 @@ static void aim(Cpu *c) {
             !(LD32(cam + 0xa9c) == 1 && LD32(cam + 0xaa4) == 1))
             c->r[2] = LD16(cam + 0x9ec) ^ 0x8000;
         c->r[2] = (uint16_t)(c->r[2] + yaw);
-        if (!angular) aim_yaw_delta += yaw;
-        if (angular) {
+        if (ranged) aim_yaw_delta += yaw;
+        if (ballista) {
+            ballista_delta = (flip & 1 ? dy : -dy) * scale;
+        } else if (angular) {
             angular_pitch = angle_delta(flip & 1 ? dy : -dy, scale, &pitch_fraction);
         } else if (dy != 0) {
             float old = LDF(player + 0x14b8);
@@ -283,6 +288,17 @@ static void aim(Cpu *c) {
     }
     // Called only after the original motion / local player / entry-delay checks in 4a07a8.
     fnhook_call_original(c, FN_AIM);
+    if (ballista && ballista_delta != 0) {
+        // Mode 2 stores whole pitch units and has a different limit in each direction.
+        float old = LDF(player + 0x14b8);
+        double degrees = old * (old >= 0 ? 0.45 : 0.35) + ballista_delta;
+        double units = degrees / (degrees >= 0 ? 0.45 : 0.35) + ballista_fraction;
+        double integral = old + trunc(units - old);
+        float pitch = (float)fmax(-100, fmin(100, integral));
+        ballista_fraction = fabs(pitch) == 100 ? 0 : units - integral;
+        STF(player + 0x14b8, pitch);
+        ST16(player + 0x2714, (int)(pitch * (pitch >= 0 ? 0.45 : 0.35) * (65536.0 / 360.0) + 0.5));
+    }
     if (angular && (dx != 0 || dy != 0)) {
         // Mode 1 stores pitch directly in 2714. Apply after the original controller
         // update to avoid its integer rate * timestep quantization, keeping its +/-45deg limit.

@@ -201,3 +201,6 @@ uint32_t equipcheck_class(uint32_t rec) {
     remember_standin(rec, cls);
     return 0;
 }
+
+// Whether the game can create a hunter of the advertised weapon class.
+bool equipcheck_class_known(uint32_t cls) { return class_has_hunter(cls); }

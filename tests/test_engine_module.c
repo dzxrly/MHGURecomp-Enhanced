@@ -2,11 +2,14 @@
 // MHGU_ENGINE_MODULES_DIR - "good" (loads), "badapi" (claims API 99), "noapi" (no version), "declines" (entry returns false),
 // "notamodule" (exports neither), "hidden" (fine but not listed in enabled.txt), plus names that must be refused and a folder
 // that is missing. The Makefile checks the log. No game files needed.
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "engine_module.h"
+
+volatile uint64_t g_present_count;  // No renderer in this host-only test.
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)

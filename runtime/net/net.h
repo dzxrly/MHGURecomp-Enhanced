@@ -32,8 +32,15 @@ typedef struct {
     } while (0)
 
 // ldn.c
+#define LDN_AUX_HP_SCALE 0xE6u    // host's Monster HP settings
 bool ldn_net_up(void);           // a network exists (hosting with it created, or joined)
+bool ldn_offline(void);         // no active or recently closed network, including Hunter Search
 bool ldn_hosting(void);          // we host it
+bool ldn_crossplay(void);        // an emulator room or Ryujinx LDN lobby; native-only sync is off
+void ldn_log_state(void);        // the state and the game's last state-changing call, whether it returned (window close)
+// The hub's players and their maximum, and an id for it (a hash of its session id: the same in every player's
+// game); false: no hub.
+bool ldn_party(int *n, int *max, char *id, size_t size);
 uint32_t ldn_own_ip(void);        // 0 without a network
 uint32_t ldn_broadcast_ip(void);
 void ldn_send(const VPacket *p, const void *data, uint32_t len);  // from a local socket: into the network
@@ -55,6 +62,8 @@ bool ldn_join_code(const char *typed, const char *server);
 enum { LDN_INVITE_NONE, LDN_INVITE_SEARCHING, LDN_INVITE_READY, LDN_INVITE_NOT_FOUND, LDN_INVITE_FAILED,
        LDN_INVITE_OLD_SERVER };
 int ldn_invite_state(char *code, size_t size);  // LDN_INVITE_*; code: the last code asked for ("ABCD-EFGH")
+bool ldn_join_secret(char *out, size_t size);   // Discord's join secret for our hub ("ABCD-EFGH@server")
+void ldn_join_from_secret(const char *secret);  // someone's Discord "Join": only for our own hub server
 
 // Friends (link version 4): this install's friend code and the list, in the save folder (friends-id.bin,
 // friends.txt); the hub server tells each player which of the friends it lists are online and list it back.
@@ -89,9 +98,6 @@ int ldn_friend_account_ids(uint64_t *out, int max);
 int ldn_game_friends(uint64_t *ids, char (*names)[33], int max);  // the same, with the names in our list
 void friends_aux_received(const void *data, uint32_t len);  // an F_AUX message from another game (0xE9: a friend hello)
 
-// Called from the game thread when its selected hunter is loaded.
-void ldn_hunter_name_update(void);
-
 // vsock.c
 void vsock_deliver(const VPacket *p, const void *data, uint32_t len);  // from the network to the local sockets
 void vsock_peer_gone(uint32_t ip);  // a node left: its TCP connections end
@@ -100,9 +106,14 @@ void vsock_network_down(void);      // the network is gone: every connection end
 // emsync.c: small monsters synced between the players in a zone
 void emsync_tick(void);             // each frame, from the game's input polling
 void emsync_aux_received(const void *data, uint32_t len);  // an F_AUX message from another game
-void hitsync_tick(void);
-void hitsync_aux_received(const void *data, uint32_t len);
-void partsync_aux_received(const void *data, uint32_t len);
+
+// hitsync.c: melee hits reported by the hunter who made them
+void hitsync_tick(void);            // each frame, from the game's input polling
+void hitsync_aux_received(const void *data, uint32_t len);  // an F_AUX message, or in crossplay a datagram to this port:
+#define HITSYNC_UDP_PORT 47318      // the emulators' Lag Compensation plugin's port (crossplay)
+
+// partsync.c: a large monster's part breaks sent when they happen, not with its next action
+void partsync_aux_received(const void *data, uint32_t len);  // an F_AUX message from another game
 
 // hle/hpscale.c: large monster HP by the number of hunters; the host's settings go to the others
 void hpscale_tick(void);            // each frame, from the game's input polling

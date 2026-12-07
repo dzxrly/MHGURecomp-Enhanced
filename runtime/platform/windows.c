@@ -1,3 +1,4 @@
+#include "../log.h"
 // Windows host layer (runtime/platform.h).
 #include <windows.h>
 #include <shlobj.h>
@@ -127,6 +128,13 @@ bool plat_choose_input(int *mode, bool *ask_again) {
     *mode = choice.mode; *ask_again = choice.ask; return true;
 }
 
+// ---- dedicated GPU on hybrid laptops
+// NVIDIA Optimus and AMD switchable-graphics drivers read these from the exe at start: without them an unknown exe is
+// put on the integrated GPU, and Optimus can leave the NVIDIA GPU out of the Vulkan device list entirely, so neither
+// pick_device's discrete-first rule nor Windows' Graphics settings get to choose it. (MHGU_GPU still picks any listed one.)
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
 // ---- guest address space
 // The 4 GB window is reserved up front; pages are committed on their first touch by the exception handler below
 // (64 KB at a time), so only memory the game uses is backed.
@@ -175,7 +183,7 @@ void plat_commit(uint64_t addr, uint64_t size) {
     if (!size) return;
     uint64_t a = addr & ~0xFFFull, e = (addr + size + 0xFFF) & ~0xFFFull;
     if (!VirtualAlloc((void *)(uintptr_t)a, e - a, MEM_COMMIT, PAGE_READWRITE))
-        fprintf(stderr, "[plat] commit %llx+%llx failed (%lu)\n", (unsigned long long)addr, (unsigned long long)size,
+        rt_log("[plat] commit %llx+%llx failed (%lu)\n", (unsigned long long)addr, (unsigned long long)size,
                 GetLastError());
 }
 
@@ -328,6 +336,19 @@ bool plat_user_dir(char *buf, size_t size) {
     return narrow_folder(dir, buf, size);
 }
 
+const char *plat_utf8_path(const char *path, char *buf, size_t size) {
+    wchar_t w[1024];
+    int n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path, -1, w, 1024);
+    if (!n || !WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, (int)size, NULL, NULL)) snprintf(buf, size, "%s", path);
+    return buf;
+}
+
+bool plat_plain_entry(const char *path, bool dir) {
+    DWORD a = GetFileAttributesA(path);  // (a symlink or junction is a reparse point; GetFileAttributes doesn't follow it)
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    return dir ? (a & FILE_ATTRIBUTE_DIRECTORY) != 0 : !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
+}
+
 static int count_files(const char *dir, int depth) {
     char pat[MAX_PATH * 2];
     if (depth > 32 || snprintf(pat, sizeof pat, "%s\\*", dir) >= (int)sizeof pat) return 0;
@@ -345,6 +366,36 @@ static int count_files(const char *dir, int depth) {
     return n;
 }
 int plat_count_files(const char *dir) { return count_files(dir, 0); }
+
+bool plat_list_dir(const char *dir, PlatListFn fn, void *arg) {
+    char pat[MAX_PATH * 2];
+    if (snprintf(pat, sizeof pat, "%s\\*", dir) >= (int)sizeof pat) return false;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileExA(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        const char *n = fd.cFileName;
+        if (!strcmp(n, ".") || !strcmp(n, "..")) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // (a link or junction: what it points at, as stat)
+            char p[MAX_PATH * 2];
+            struct stat st;
+            if (snprintf(p, sizeof p, "%s\\%s", dir, n) >= (int)sizeof p || stat(p, &st) != 0) continue;
+            fn(n, S_ISDIR(st.st_mode) ? PLAT_ENT_DIR : S_ISREG(st.st_mode) ? PLAT_ENT_FILE : PLAT_ENT_OTHER,
+               (uint64_t)st.st_size, (int64_t)st.st_mtime, arg);
+            continue;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            fn(n, PLAT_ENT_DIR, 0, 0, arg);
+            continue;
+        }
+        // (the time as stat gives it: UTC seconds since 1970, from 100 ns ticks since 1601)
+        ULARGE_INTEGER t = {.LowPart = fd.ftLastWriteTime.dwLowDateTime, .HighPart = fd.ftLastWriteTime.dwHighDateTime};
+        int64_t mtime = (int64_t)((t.QuadPart - 116444736000000000ull) / 10000000ull);
+        fn(n, PLAT_ENT_FILE, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, mtime, arg);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return true;
+}
 
 void plat_error_box(const char *msg) { MessageBoxA(NULL, msg, "MHGU Recomp", MB_OK | MB_ICONERROR); }
 
@@ -379,8 +430,8 @@ void plat_print_backtrace(void) {
         uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
         const char *s = rt_host_fn_name(pc, &off);
         if (!s) s = plat_symbol(pc, &off);
-        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
-        else fprintf(stderr, "  #%-2d %016llx mhgurecomp+%llx\n", i, (unsigned long long)pc,
+        if (s) rt_log("  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
+        else rt_log("  #%-2d %016llx mhgurecomp+%llx\n", i, (unsigned long long)pc,
                      (unsigned long long)(pc - exe));
     }
 }

@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
+enum { AUDIO_OUT_STEREO, AUDIO_OUT_51 };
 enum { FACE_POSITION, FACE_LABEL };
 enum { COMBO_LENIENT, COMBO_STRICT };  // [Controls] ComboInputWindow (runtime/hle/combowin.c)
 enum { INPUT_ORIGINAL, INPUT_KEYBOARD_MOUSE };  // [Controls] InputMode (restart)
@@ -60,6 +61,10 @@ typedef struct {
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
     int face_buttons;         // FACE_*: controller face buttons by position (the Switch layout) or by their labels
+    int stick_deadzone[2];    // [Controls] Left/RightStickDeadzone: the tilt (percent) a controller's stick starts at
+                              // (runtime/host_input.c); 39 is the game's own
+    char controller[160];     // [Controls] Controller: "Auto" (or empty), or the controller this window reads, as
+                              // host_input.c pad_value writes it: "<vendor>:<product> <key> <name>"
     int ldn_port;             // local play: the port a hosted hub listens on (TCP; UDP for LAN search)
     char ldn_join[256];       // local play: hosts to search besides the LAN (host[:port], comma separated)
     int sync_small_monsters;  // multiplayer: small monsters synced like large ones (runtime/net/emsync.c)
@@ -71,6 +76,18 @@ typedef struct {
     float fov;                // 3D camera field of view factor (1: the game's)
     int ui_anchor;            // where the HUD goes on a picture wider than 16:9: UI_*
     int background_input;     // the controller keeps working while the window is in the background (runtime/ui.c)
+    int quest_hold_send;      // [Quest Rewards] HoldASend: A held on the Reward Box sends the items one after another (runtime/hle/rewardbox.c)
+    int audio_output;         // [Audio] Output: AUDIO_OUT_*, the game's 5.1 mix folded to stereo or played as it is
+    char audio_device[256];   // [Audio] Device: the playback device's name as SDL gives it; "" (or "Default") the system's
+    char pause_key[32];       // [Controls] PauseKey: Pause/Suspend's key (runtime/pause.h), by SDL's name; "" none
+    char forge_key[32];       // [Controls] ForgeMenuKey: the key that opens and closes Forge's menu (runtime/overlay.cpp),
+    int fix_kerning;          // [Graphics] FixKerning: UI text at exact places, even margins, kerning (hle/textlayout.c)
+    int fix_walk_cycle;       // [Graphics] FixWalkCycle: the village walk's root motion evened out as it loads (hle/walkcycle.c)
+    int bold_text;            // [Graphics] BoldText: UI letters stretched by the texture inset, as the game draws them
+    int title_back_exit;      // [Controls] TitleBackExit: B on the title screen's Main Menu asks to quit (runtime/hle/title_exit.c)
+    int backups_on;           // [Save Backups] Backups: a copy of the save at each save (services/fs.c)
+    int save_backups;         // [Save Backups] BackupsKept: how many of those copies are kept, 1-100
+    char backup_location[256]; // [Save Backups] BackupLocation (PC): the folder the backups go in, "" <save folder>/backups
     int volume;               // host master volume, 0..100; independent of the game's music / SFX settings
     int button_icons;         // 0: Xbox, 1: Switch, 2: PlayStation (visual guides only)
     int language;             // MENU_LANG_*: host UI language, or follow the game
@@ -93,6 +110,21 @@ typedef struct {
     MouseConversion mouse_conversion;
     char ldn_server[256];     // [Multiplayer] Server: hub server for internet hubs (host[:port]); "" the default, "Off" none
     char ldn_key[64];         // [Multiplayer] Key: matchmaking key, hubs seen only by players with the same; "" public
+    int ldn_direct;           // [Multiplayer] Direct: in an internet hub, game packets go straight between the players when
+                              // their routers let them (hole punching; they see each other's IP address), else through the server
+    char ldn_ryu_servers[256]; // [Multiplayer] RyuServers: Ryujinx LDN servers searched for crossplay (host[:port], comma separated); "" none
+    char ldn_ryu_host[128];   // [Multiplayer] RyuHost: the Ryujinx LDN server a hosted hub is created on, for Ryujinx players to join; "" a normal hub
+    char ldn_ryu_pass[40];    // [Multiplayer] RyuPassphrase: "" public lobbies, or "Ryujinx-" + 8 hex digits for a private group
+    char ldn_room_server[128]; // [Multiplayer] RoomServer: a suyu-family emulator room joined for crossplay (host[:port]); "" none
+    char ldn_room_pass[64];   // [Multiplayer] RoomPassword
+    char ldn_room_nick[32];   // [Multiplayer] RoomName: the name shown in the room; "" MHGU Player
+    int ldn_room_host;        // [Multiplayer] RoomHost: a hub you create lives in the room, for emulator players to join
+    int ldn_ryu_serve;        // [Multiplayer] RyuServe: this game runs the Ryujinx LDN server itself (runtime/net/ryusrv/) while local play is open
+    int ldn_ryu_serve_port;   // [Multiplayer] RyuServePort: its port; 0 = 30456, the LdnServer default
+    int ldn_room_serve;       // [Multiplayer] RoomServe: this game runs a suyu-style room itself (runtime/net/roomsrv.c): the pseudo room for suyu-family players
+    int ldn_room_serve_port;  // [Multiplayer] RoomServePort: its port; 0 = 24872, the rooms' default
+    int discord;               // [Multiplayer] DiscordRichPresence
+    int discord_hunter;        // [Multiplayer] DiscordShowHunter: include the hunter's name and rank
     int ldn_friend_requests, ldn_friend_online_notices, ldn_friend_hub_notices;
     int lag_compensation, share_deviant;
     int jit;                  // [Application] experimental interpreter JIT, applied at launch
@@ -100,6 +132,24 @@ typedef struct {
                               // name for it ("/", "Y"...); "" none
     int fxaa_mode;            // [Graphics] FXAAMode: FXAA_*, which FXAA draws while FXAA is on
     int smooth_gradients;     // [Graphics] SmoothGradients: the game's RGBA8 render targets as RGBA16 (nvn/vulkan/textures.c)
+    int aniso;               // [Graphics] AnisotropicFiltering: 1, 2, 4, 8 or 16
+    int hdr;                  // [HDR] HDR: HDR10 / scRGB output on an HDR display (nvn/vulkan/hdr.c), 0 SDR
+    float hdr_peak;           // [HDR] PeakBrightness: the display's peak, nits
+    float hdr_game;           // [HDR] GameBrightness: the 3D picture's white (SDR 100%), nits
+    float hdr_ui;             // [HDR] UIBrightness: HUD, menus, text and the settings menu, nits
+    int hdr_tonemap;          // [HDR] ToneMapper: HDR_TONEMAP_*
+    int hdr_gamma;            // [HDR] GammaCorrection: HDR_GAMMA_* (as RenoDX: Off, 2.2, BT.1886 = 2.4)
+    float hdr_exposure;       // [HDR] Exposure: 0 .. 2, 1 = the game's
+    float hdr_highlights;     // [HDR] Highlights, Shadows, Contrast, Saturation, HighlightSaturation: 0 .. 100, 50 = the
+    float hdr_shadows;        //       game's (RenoDX's colour grading sliders)
+    float hdr_contrast;
+    float hdr_saturation;
+    float hdr_highlight_saturation;
+    float hdr_flare;          // [HDR] Flare: 0 .. 100, 0 = none
+    float hdr_bloom;          // [HDR] Bloom: the game's bloom strength, 0 .. 100 %
+    int hdr_scene;            // [HDR] UnclampedScene: the render-size scene targets as RGBA16F too (not only the post chain)
+    int hdr_format;           // [HDR] HDRFormat: HDR_FORMAT_*, the window image's format
+    int hdr_analysis;         // [HDR] Analysis: the HDR analysis overlay (nvn/vulkan/hdr.c, overlay.cpp)
     int dlss_nr;              // [Graphics] NeuralRendering: independent, HUD-free DLSS 5 NR
     float nr_intensity;       // [Graphics] NRIntensity: 0..2
     int nr_runtime;           // INI-only NR_RUNTIME_*: Auto or an explicit runtime
@@ -125,25 +175,36 @@ enum { UPDATES_ASK, UPDATES_AUTO, UPDATES_OFF };
 enum { THEME_GOLD, THEME_BLUE, THEME_HUNTER };  // [Application] Theme
 enum { UI_CENTER = 1, UI_21_9, UI_32_9, UI_EDGES };  // the middle 16:9, 21:9, 32:9, the picture's sides
 enum { FSR_UP_3, FSR_UP_4, FSR_UP_DLSS, FSR_UP_XESS };  // [Graphics] Upscaler
+enum { HDR_GAMMA_OFF, HDR_GAMMA_22, HDR_GAMMA_24 };                   // [HDR] GammaCorrection
+enum { HDR_TONEMAP_VANILLA, HDR_TONEMAP_NONE, HDR_TONEMAP_RENODRT };  // [HDR] ToneMapper
+enum { HDR_FORMAT_AUTO, HDR_FORMAT_HDR10, HDR_FORMAT_SCRGB };  // [HDR] HDRFormat
 enum { FG_OFF, FG_FSR, FG_DLSS };
 enum { NR_RUNTIME_AUTO, NR_RUNTIME_OFFICIAL, NR_RUNTIME_SM89 };
 enum { NR_PRESET_A = 1, NR_PRESET_B = 2 };
 enum { FSR_NATIVE, FSR_QUALITY, FSR_BALANCED, FSR_PERFORMANCE, FSR_ULTRA_PERFORMANCE };  // output / render: 1, 1.5, 1.7, 2, 3
 
 extern Config g_config;
-static inline bool config_temporal(void) { return g_config.fsr || g_config.dlss_nr || g_config.frame_generation != FG_OFF; }
-enum { FG_STATUS_OFF, FG_STATUS_WAITING, FG_STATUS_ACTIVE, FG_STATUS_UNAVAILABLE };
+static inline bool config_temporal_for(const Config *c) {
+    return !c->hdr && (c->fsr || c->dlss_nr || c->frame_generation != FG_OFF);
+}
+static inline bool config_temporal(void) { return config_temporal_for(&g_config); }
+enum { FG_STATUS_OFF, FG_STATUS_WAITING, FG_STATUS_ACTIVE, FG_STATUS_UNAVAILABLE, FG_STATUS_HDR };
 // Status and rates describe the same sample. A display rate of -1 means the vendor count was unavailable.
 void config_fg_report(int status, int max_multiplier, int render_fps, int display_fps);
 void config_fg_status(int *status, int *max_multiplier, int *render_fps, int *display_fps);
 PerformanceOverlay config_performance_overlay(void);
 extern uint32_t g_render_size[2];  // read by the game code (tools/gen.py PATCHES: its docked render size)
+extern uint32_t g_render_host[2];  // size of the host's 3D targets
+extern float g_rscale[2];          // host-to-guest render-target scale (1 when temporal processing is active)
 extern float g_render_aspect;      // the picture's shape, 16:10 or wider: the 3D cameras' aspect (tools/gen.py PATCHES)
 extern float g_fov_scale;          // boot diagnostic value; camera_fovy reads config_live_fov()
 extern uint32_t g_ui_size[2];      // the game's 2D canvas size (tools/gen.py PATCHES: 0xdbcd48, 0xdbcd54)
 extern float g_ui_anchor_aspect;   // the HUD's width / height, 16:9 .. g_render_aspect (nvn/vulkan/exec.c)
 extern uint32_t g_fsr_output[2];   // FSR on: the size it upscales to (what g_render_size would be without it), else 0
 extern float g_fsr_lod_bias;       // FSR on: texture LOD bias for the lower render size, log2(render / output); else 0
+float camera_aspect(float aspect);
+extern volatile float g_preview_box_aspect[4];
+extern volatile uint64_t g_preview_box_present[4], g_preview_cam_present;
 float camera_fovy(float fovy, float aspect);  // a 3D camera's vertical field of view for its aspect (gen.py PATCHES)
 
 void config_load(void);  // before the window and the guest start
@@ -223,6 +284,9 @@ bool config_live_share_urgent(void);
 bool config_live_share_deviant(void);
 bool config_live_lag_compensation(void);
 bool config_live_friend_requests(void);
+bool config_live_ldn_direct(void);
+bool config_live_discord(void);
+bool config_live_discord_hunter(void);
 bool config_live_friend_online_notices(void);
 bool config_live_friend_hub_notices(void);
 bool config_menu_chord(void);
@@ -240,7 +304,23 @@ bool config_confirm_exit(void); // atomic, safe on the host main thread
 bool config_graphics_snapshot(Config *out, uint64_t *revision);
 void config_graphics_resolve(Config *c, uint32_t render[2], uint32_t output[2], float *aspect, float *anchor);
 int config_live_prewarm(void);
+int config_live_aniso(void);
+void config_set_live_aniso(int level);
+void config_set_live_hdr(int on);
+void config_graphics_hdr_active(bool active);
 void config_graphics_dimensions(uint32_t render[2], uint32_t output[2], bool write);
+
+int config_live_stick_deadzone(int stick);
+int config_live_controller(char *buf, size_t size);
+int config_live_pause_key(void);
+int config_live_forge_key(void);
+int config_live_fix_kerning(void);
+int config_live_bold_text(void);
+int config_live_quest_hold_send(void);
+int config_live_save_backups(void);
+int config_audio_output(void);
+void config_audio_device(char *name, size_t size);
+bool config_title_back_exit(void);
 
 #ifdef __cplusplus
 }

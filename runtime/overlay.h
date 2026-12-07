@@ -13,7 +13,7 @@ extern "C" {
 
 // From runtime/forge.c once plugins are loaded: font (a .ttf; NULL: ImGui's own), its size in pixels at 720 lines
 // (scaled with the window), the key that opens the menu (SDL scancode = HID usage, as Forge's config has it).
-void overlay_init(const char *font_path, float font_size, int menu_key);
+void overlay_init(const char *font_path, float font_size);
 bool overlay_enabled(void);
 bool overlay_menu_open(void);
 bool overlay_settings_dirty(void);
@@ -23,8 +23,14 @@ void overlay_face_positions(const int positions[4]);
 int overlay_face_position(int semantic); // A, B, X, Y -> physical south/east/west/north.
 void overlay_menu_chord(void);
 void overlay_toggle_settings(void); // host main thread: F1 or Start + Back
-// Any thread: a notice shown over the game for a few seconds (title on its own line; the latest replaces any other).
+// Any thread: queue a notice over the game for seven seconds, with its title on its own line.
 void overlay_notice(const char *title, const char *text);
+void overlay_notice_for(const char *title, const char *text, uint32_t ms);
+void overlay_notice_replace(const char *title, const char *text, uint32_t ms);  // as it, replacing any with the same title
+// Render thread: the overlay frame being drawn has a notice; hold: frames built from now on leave notices out (a
+// screenshot taken without one)
+bool overlay_notice_drawn(void);
+void overlay_notice_hold(bool hold);
 
 // Host main thread: an event for ImGui while the menu is open (true: taken, not for the game) - and the menu key.
 bool overlay_event(const SDL_Event *e);
@@ -47,6 +53,7 @@ typedef struct {
     uint32_t width, height;
 } OverlayTarget;
 void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t);
+bool overlay_busy(void);  // a draw snapshot needs the HDR composition path
 void overlay_loading(VkCommandBuffer cb, const OverlayTarget *t);
 
 // Forge 2.0 texture IDs are distinct from the descriptors used by Dear ImGui's Vulkan backend.

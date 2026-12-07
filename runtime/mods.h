@@ -35,6 +35,9 @@ const char *mods_exefs_file(const char *name, char *path, size_t n, bool (*skip)
 void forge_init(void);  // Forge plugins from the mods' RomFS (runtime/forge.c): before the game starts
 void hpscale_init(void);  // large monster HP by the number of hunters (runtime/hle/hpscale.c)
 bool hpscale_village_from_hub(uint32_t quest);
+void netrate_init(void);  // log UDP and RPC send rates with MHGU_NETRATE
+struct Cpu;
+void villagehub_tick(struct Cpu *c);
 void villagehub_init(void);  // Village quests at the Hub / Pub counter (runtime/hle/villagehub.c)
 void hatestep_init(void);
 void shellstep_init(void);
@@ -56,3 +59,11 @@ const char *cheats_dir(void);
 void cheats_make_dir(void);  // creates an empty cheats/ (standalone: shows players where cheats go)
 void cheats_init(void);      // loads them and runs them once: before the game starts
 void cheats_frame(void);     // runs them for a frame the game presented (the window loop, each pass)
+
+void rewardbox_init(void);  // the quest rewards screen: sending the rewards to the item box faster (runtime/hle/rewardbox.c)
+
+void emjump_init(void);  // Plesioth's hop out of the water on the 30 fps arc (runtime/hle/emjump.c)
+
+void walkcycle_init(void);  // [Graphics] FixWalkCycle: the village walk's lurch evened out as it loads (runtime/hle/walkcycle.c)
+
+void fastload_init(void);  // shorter transitions when not in a network session (runtime/hle/fastload.c)

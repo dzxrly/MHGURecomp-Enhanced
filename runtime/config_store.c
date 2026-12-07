@@ -27,7 +27,8 @@ void config_graphics_dimensions(uint32_t render[2], uint32_t output[2], bool wri
     else { memcpy(render, active_render, sizeof active_render); memcpy(output, active_output, sizeof active_output); }
     SDL_UnlockSpinlock(&graphics_lock);
 }
-static SDL_AtomicInt live_prewarm, active_fsr, active_neural;
+static SDL_AtomicInt live_prewarm, active_fsr, active_neural, active_hdr;
+static SDL_AtomicInt live_aniso = {1};
 
 bool config_graphics_snapshot(Config *out, uint64_t *revision) {
     SDL_LockSpinlock(&graphics_lock);
@@ -85,6 +86,7 @@ void config_graphics_report(bool neural, int status) {
     SDL_SetAtomicInt(neural ? &neural_backend : &graphics_backend, status);
 }
 bool config_upscaling_active(void) {
+    if (SDL_GetAtomicInt(&active_hdr)) return false;
     switch (SDL_GetAtomicInt(&graphics_backend)) {
     case GFX_FSR3: case GFX_FSR4: case GFX_DLSS: case GFX_DLSS_SL: case GFX_XESS: {
         uint32_t render[2], output[2];
@@ -95,7 +97,9 @@ bool config_upscaling_active(void) {
         return false;
     }
 }
+void config_graphics_hdr_active(bool active) { SDL_SetAtomicInt(&active_hdr, active); }
 const char *config_graphics_status(bool neural) {
+    if (SDL_GetAtomicInt(&active_hdr)) return "Off (HDR)";
     if (neural && !config_neural_gpu_supported()) return "GPU unsupported";
     switch (SDL_GetAtomicInt(neural ? &neural_backend : &graphics_backend)) {
     case GFX_WAITING: return "Waiting for a 3D scene";
@@ -114,9 +118,24 @@ const char *config_graphics_status(bool neural) {
     }
 }
 const char *config_neural_rendering_hint(void) {
+    if (SDL_GetAtomicInt(&active_hdr)) return NULL;
     if (SDL_GetAtomicInt(&neural_backend) != GFX_NR_OFFICIAL_UNAVAILABLE) return NULL;
     return "Neural rendering is disabled for this session. To try SM89, set NRRuntime = SM89 under [Graphics] in mhgurecomp.ini and restart the game.";
 }
+static SDL_AtomicInt live_kerning;
+static SDL_AtomicInt live_bold;
+static SDL_AtomicInt live_stick_deadzone[2] = {{39}, {39}};
+static SDL_SpinLock live_controller_lock;  // [Controls] Controller (runtime/host_input.c)
+static char live_controller[sizeof saved.controller] = "Auto";
+static int live_controller_gen;
+static SDL_AtomicInt live_pause_key = {SDL_SCANCODE_PAUSE};
+static SDL_AtomicInt live_forge_key = {SDL_SCANCODE_INSERT};
+static SDL_AtomicInt title_back_exit = {1};
+static SDL_AtomicInt live_hold_send = {1};
+static SDL_AtomicInt live_backups;
+static SDL_AtomicInt audio_output;
+static SDL_SpinLock audio_device_lock;
+static char audio_device[sizeof saved.audio_device];
 static SDL_AtomicInt volume = {100}, confirm_exit = {1}, language = {0}, mute_in_background, window_focused = {1};
 static SDL_AtomicInt live_fps, live_fov, live_mouse, live_draw = {0x3f800000}, live_fxaa = {1}, live_msaa = {1},
                      live_vsync = {1}, live_face, live_menu_confirm, live_background = {1}, live_combo, live_chat_key,
@@ -131,6 +150,7 @@ static float get_float(SDL_AtomicInt *slot) {
 static SDL_AtomicInt live_ldn_port = {39500}, live_sync_small_monsters;
 static SDL_AtomicInt live_village, live_bonus, live_urgent, live_menu_chord, live_loading;
 static SDL_AtomicInt live_deviant, live_lagcomp, live_friend_requests, live_friend_online, live_friend_hub;
+static SDL_AtomicInt live_ldn_direct, live_discord, live_discord_hunter;
 static SDL_SpinLock live_hp_lock;
 static HpScale live_hp;
 static char live_ldn_join[sizeof saved.ldn_join];
@@ -144,7 +164,7 @@ static void publish_live(const Config *c, bool all) {
     bool changed = all;
     for (int i = 0; i < g_nsettings; i++) {
         const ConfigSetting *s = &g_settings[i];
-        if (strcmp(s->section, "Graphics") || s->restart) continue;
+        if ((strcmp(s->section, "Graphics") && strcmp(s->section, "HDR")) || s->restart) continue;
         if (!all && config_equal(s, c, &saved)) continue;
         size_t size = s->kind == SET_FLOAT || s->kind == SET_ASPECT ? sizeof(float) : sizeof(int);
         memcpy((char *)&graphics + s->field, (const char *)c + s->field, size);
@@ -156,6 +176,20 @@ static void publish_live(const Config *c, bool all) {
     SDL_SetAtomicInt(&active_fsr, graphics.fsr);
     SDL_SetAtomicInt(&active_neural, graphics.dlss_nr);
     SDL_SetAtomicInt(&live_prewarm, graphics.shader_prewarm);
+    if (all || c->aniso != saved.aniso) config_set_live_aniso(c->aniso);
+    for (int i = 0; i < 2; i++)
+        if (all || c->stick_deadzone[i] != saved.stick_deadzone[i]) SDL_SetAtomicInt(&live_stick_deadzone[i], c->stick_deadzone[i]);
+    if (all || strcmp(c->controller, saved.controller)) {
+        SDL_LockSpinlock(&live_controller_lock);
+        SDL_strlcpy(live_controller, c->controller, sizeof live_controller);
+        live_controller_gen++;
+        SDL_UnlockSpinlock(&live_controller_lock);
+    }
+    if (all || c->fix_kerning != saved.fix_kerning) SDL_SetAtomicInt(&live_kerning, c->fix_kerning);
+    if (all || c->bold_text != saved.bold_text) SDL_SetAtomicInt(&live_bold, c->bold_text);
+    if (all || c->quest_hold_send != saved.quest_hold_send) SDL_SetAtomicInt(&live_hold_send, c->quest_hold_send);
+    if (all || c->save_backups != saved.save_backups || c->backups_on != saved.backups_on)
+        SDL_SetAtomicInt(&live_backups, c->backups_on ? c->save_backups : 0);
     if (all || c->fps != saved.fps) set_float(&live_fps, (float)c->fps);
     if (all || c->fov != saved.fov) set_float(&live_fov, c->fov);
     if (all || c->mouse_sensitivity != saved.mouse_sensitivity) set_float(&live_mouse, c->mouse_sensitivity);
@@ -169,6 +203,10 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->combo_window != saved.combo_window) SDL_SetAtomicInt(&live_combo, c->combo_window);
     if (all || strcmp(c->chat_key, saved.chat_key))
         SDL_SetAtomicInt(&live_chat_key, *c->chat_key ? (int)SDL_GetScancodeFromName(c->chat_key) : 0);
+    if (all || strcmp(c->pause_key, saved.pause_key))
+        SDL_SetAtomicInt(&live_pause_key, *c->pause_key ? (int)SDL_GetScancodeFromName(c->pause_key) : 0);
+    if (all || strcmp(c->forge_key, saved.forge_key))
+        SDL_SetAtomicInt(&live_forge_key, *c->forge_key ? (int)SDL_GetScancodeFromName(c->forge_key) : 0);
     if (all || c->fxaa_mode != saved.fxaa_mode) SDL_SetAtomicInt(&live_fxaa_mode, c->fxaa_mode);
     if (all || c->smooth_gradients != saved.smooth_gradients) SDL_SetAtomicInt(&live_smooth, c->smooth_gradients);
     if (all || c->ldn_port != saved.ldn_port) SDL_SetAtomicInt(&live_ldn_port, c->ldn_port);
@@ -178,6 +216,9 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->share_urgent != saved.share_urgent) SDL_SetAtomicInt(&live_urgent, c->share_urgent);
     if (all || c->share_deviant != saved.share_deviant) SDL_SetAtomicInt(&live_deviant, c->share_deviant);
     if (all || c->lag_compensation != saved.lag_compensation) SDL_SetAtomicInt(&live_lagcomp, c->lag_compensation);
+    if (all || c->ldn_direct != saved.ldn_direct) SDL_SetAtomicInt(&live_ldn_direct, c->ldn_direct);
+    if (all || c->discord != saved.discord) SDL_SetAtomicInt(&live_discord, c->discord);
+    if (all || c->discord_hunter != saved.discord_hunter) SDL_SetAtomicInt(&live_discord_hunter, c->discord_hunter);
     if (all || c->ldn_friend_requests != saved.ldn_friend_requests) SDL_SetAtomicInt(&live_friend_requests, c->ldn_friend_requests);
     if (all || c->ldn_friend_online_notices != saved.ldn_friend_online_notices)
         SDL_SetAtomicInt(&live_friend_online, c->ldn_friend_online_notices);
@@ -203,6 +244,11 @@ void config_store_loaded(const Config *c) {
     publish_live(c, !have_saved);
     saved = *c; have_saved = true;
     SDL_SetAtomicInt(&language, c->language);
+    SDL_SetAtomicInt(&title_back_exit, c->title_back_exit);
+    SDL_SetAtomicInt(&audio_output, c->audio_output);
+    SDL_LockSpinlock(&audio_device_lock);
+    SDL_strlcpy(audio_device, c->audio_device, sizeof audio_device);
+    SDL_UnlockSpinlock(&audio_device_lock);
     SDL_SetAtomicInt(&volume, c->volume);
     SDL_SetAtomicInt(&mute_in_background, c->mute_in_background);
     SDL_SetAtomicInt(&confirm_exit, c->confirm_exit);
@@ -239,12 +285,24 @@ float config_live_fps(void) { return get_float(&live_fps); }
 float config_live_fov(void) { return get_float(&live_fov); }
 float config_live_mouse_sensitivity(void) { return get_float(&live_mouse); }
 float config_live_draw_distance(void) { return get_float(&live_draw); }
-int config_live_fxaa(void) { return SDL_GetAtomicInt(&active_fsr) ? 0 : SDL_GetAtomicInt(&live_fxaa); }
+int config_live_aniso(void) { return SDL_GetAtomicInt(&live_aniso); }
+void config_set_live_aniso(int af) {
+    SDL_SetAtomicInt(&live_aniso, af >= 16 ? 16 : af >= 8 ? 8 : af >= 4 ? 4 : af >= 2 ? 2 : af >= 1 ? 1 : 0);
+}
+void config_set_live_hdr(int on) {
+    SDL_LockSpinlock(&graphics_lock);
+    graphics.hdr = on != 0;
+    ++graphics_revision;
+    SDL_UnlockSpinlock(&graphics_lock);
+}
+int config_live_fxaa(void) {
+    return !SDL_GetAtomicInt(&active_hdr) && SDL_GetAtomicInt(&active_fsr) ? 0 : SDL_GetAtomicInt(&live_fxaa);
+}
 int config_live_msaa(void) {
     bool temporal = SDL_GetAtomicInt(&active_fsr) || g_config.frame_generation == FG_FSR ||
                     (g_config.frame_generation == FG_DLSS && config_dlss_fg_supported()) ||
                     (SDL_GetAtomicInt(&active_neural) && config_neural_gpu_supported());
-    return temporal ? 1 : SDL_GetAtomicInt(&live_msaa);
+    return temporal && !SDL_GetAtomicInt(&active_hdr) ? 1 : SDL_GetAtomicInt(&live_msaa);
 }
 int config_live_prewarm(void) { return SDL_GetAtomicInt(&live_prewarm); }
 int config_live_vsync(void) { return SDL_GetAtomicInt(&live_vsync); }
@@ -253,6 +311,8 @@ int config_live_face_buttons(void) { return SDL_GetAtomicInt(&live_face); }
 int config_live_background_input(void) { return SDL_GetAtomicInt(&live_background); }
 int config_live_combo_window(void) { return SDL_GetAtomicInt(&live_combo); }
 int config_live_chat_key(void) { return SDL_GetAtomicInt(&live_chat_key); }
+int config_live_pause_key(void) { return SDL_GetAtomicInt(&live_pause_key); }
+int config_live_forge_key(void) { return SDL_GetAtomicInt(&live_forge_key); }
 int config_live_fxaa_mode(void) { return SDL_GetAtomicInt(&live_fxaa_mode); }
 int config_live_smooth_gradients(void) { return SDL_GetAtomicInt(&live_smooth); }
 void config_live_ldn(char *server, size_t server_size, char *key, size_t key_size) {
@@ -269,6 +329,9 @@ bool config_live_share_urgent(void) { return SDL_GetAtomicInt(&live_urgent); }
 bool config_live_share_deviant(void) { return SDL_GetAtomicInt(&live_deviant); }
 bool config_live_lag_compensation(void) { return SDL_GetAtomicInt(&live_lagcomp); }
 bool config_live_friend_requests(void) { return SDL_GetAtomicInt(&live_friend_requests); }
+bool config_live_ldn_direct(void) { return SDL_GetAtomicInt(&live_ldn_direct); }
+bool config_live_discord(void) { return SDL_GetAtomicInt(&live_discord); }
+bool config_live_discord_hunter(void) { return SDL_GetAtomicInt(&live_discord_hunter); }
 bool config_live_friend_online_notices(void) { return SDL_GetAtomicInt(&live_friend_online); }
 bool config_live_friend_hub_notices(void) { return SDL_GetAtomicInt(&live_friend_hub); }
 bool config_menu_chord(void) { return SDL_GetAtomicInt(&live_menu_chord); }
@@ -301,6 +364,12 @@ Config config_editable(void) { return saved; }
 float config_audio_gain(void) {
     if (SDL_GetAtomicInt(&mute_in_background) && !SDL_GetAtomicInt(&window_focused)) return 0.0f;
     return SDL_GetAtomicInt(&volume) / 100.0f;
+}
+int config_audio_output(void) { return SDL_GetAtomicInt(&audio_output); }
+void config_audio_device(char *name, size_t size) {
+    SDL_LockSpinlock(&audio_device_lock);
+    SDL_strlcpy(name, audio_device, size);
+    SDL_UnlockSpinlock(&audio_device_lock);
 }
 void config_window_focus(bool focused) { SDL_SetAtomicInt(&window_focused, focused); }
 bool config_confirm_exit(void) { return SDL_GetAtomicInt(&confirm_exit) != 0; }
@@ -538,3 +607,23 @@ bool config_save(const Config *c, char *error, size_t error_size) {
     config_store_loaded(c);
     return true;
 }
+
+int config_live_stick_deadzone(int stick) { return SDL_GetAtomicInt(&live_stick_deadzone[stick != 0]); }
+
+int config_live_controller(char *buf, size_t size) {
+    SDL_LockSpinlock(&live_controller_lock);
+    SDL_strlcpy(buf, live_controller, size);
+    int gen = live_controller_gen;
+    SDL_UnlockSpinlock(&live_controller_lock);
+    return gen;
+}
+
+int config_live_fix_kerning(void) { return SDL_GetAtomicInt(&live_kerning); }
+
+int config_live_bold_text(void) { return SDL_GetAtomicInt(&live_bold); }
+
+int config_live_quest_hold_send(void) { return SDL_GetAtomicInt(&live_hold_send); }
+
+int config_live_save_backups(void) { return SDL_GetAtomicInt(&live_backups); }
+
+bool config_title_back_exit(void) { return SDL_GetAtomicInt(&title_back_exit) != 0; }

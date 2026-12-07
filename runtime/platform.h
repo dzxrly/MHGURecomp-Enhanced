@@ -31,7 +31,8 @@ int plat_protect(uint64_t host_addr, uint64_t size, int prot);
 // their host addresses into pages (at most max; a full array means "maybe more": treat all as written), *page = the
 // tracking granularity. -1: no write tracking.
 // Is host addr in committed, readable memory? *end = where that region (committed or not) ends. (Debug scans.)
-bool plat_committed(uint64_t addr, uint64_t *end);int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
+bool plat_committed(uint64_t addr, uint64_t *end);
+int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
 
 // ---- time
 uint64_t plat_now_ns(void);                // monotonic
@@ -56,6 +57,11 @@ bool plat_use_folder(const char *utf8, char *buf, size_t size);
 // The files in a folder and its subfolders, 0 if it can't be read (main.c: whether the player's romfs is complete;
 // the system's own listing, not a stat per file: ~80 ms for the game's 35531 on Windows).
 int plat_count_files(const char *dir);
+enum { PLAT_ENT_OTHER = 0, PLAT_ENT_FILE, PLAT_ENT_DIR };
+typedef void (*PlatListFn)(const char *name, int kind, uint64_t size, int64_t mtime, void *arg);
+bool plat_list_dir(const char *dir, PlatListFn fn, void *arg);
+bool plat_plain_entry(const char *path, bool dir);
+const char *plat_utf8_path(const char *path, char *buf, size_t size);
 void plat_error_box(const char *msg);
 bool plat_choose_input(int *mode, bool *ask_again); // false: user cancelled; no settings are written
 void plat_fatal_notice(void);

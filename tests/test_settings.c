@@ -15,6 +15,8 @@
 #define set_env(key, value) setenv(key, value, 1)
 #endif
 
+volatile uint64_t g_present_count;  // config.c's preview-camera frame age
+
 static char *read_file(const char *path) {
     FILE *f = fopen(path, "rb"); assert(f);
     fseek(f, 0, SEEK_END); long size = ftell(f); rewind(f);
@@ -259,7 +261,8 @@ int main(int argc, char **argv) {
         if (strcmp(g_settings[i].section, "Graphics")) continue;
         const char *key = g_settings[i].key;
         assert(g_settings[i].restart == (!strcmp(key, "NRRuntime") || !strcmp(key, "NRPreset") ||
-                                          !strcmp(key, "FrameGeneration") || !strcmp(key, "DLSSGeneratedFrames")));
+                                          !strcmp(key, "FrameGeneration") || !strcmp(key, "DLSSGeneratedFrames") ||
+                                          !strcmp(key, "FixWalkCycle")));
     }
     assert(config_restart_key("framerate") == config_restart_key("FPS") && !config_restart_key("NoSuchKey"));
     // The menu's help: the default ini's comments, wrapped lines joined, the default last (none when empty)

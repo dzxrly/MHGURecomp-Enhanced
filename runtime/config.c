@@ -3,7 +3,8 @@
 // deleting it resets everything; keys that are missing or not understood keep their defaults (the log says which).
 //   MHGU_CONFIG=<path>   another settings file
 //   MHGU_WINDOW=WxH      windowed at that size, MHGU_RENDER=WxH  3D resolution, MHGU_MSAA=1|2|4|8, MHGU_FXAA=0|1,
-//                        MHGU_RT16=0|1 (SmoothGradients), MHGU_PAD_POSITIONAL=0|1 (test runs; override the file)
+//                        MHGU_RT16=0|1 (SmoothGradients), MHGU_FIX_KERNING=0|1, MHGU_BOLD_TEXT=0|1, MHGU_HDR=0|1,
+//                        MHGU_PAD_POSITIONAL=0|1 (test runs; override the file)
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -17,6 +18,21 @@
 #include "config.h"
 #include "rt.h"
 
+#ifdef __ANDROID__
+#define HDR_SCENE_DEFAULT 0
+#define HDR_SCENE_DEFAULT_INI "Off"
+#else
+#define HDR_SCENE_DEFAULT 1
+#define HDR_SCENE_DEFAULT_INI "On"
+#endif
+// [Anti-aliasing] FXAA: off by default on Android
+#ifdef __ANDROID__
+#define FXAA_DEFAULT 0
+#define FXAA_DEFAULT_INI "Off"
+#else
+#define FXAA_DEFAULT 1
+#define FXAA_DEFAULT_INI "On"
+#endif
 #define CONFIG_DEFAULT_VALUES \
     /* [Graphics] */ \
     .display_mode = DISPLAY_BORDERLESS, \
@@ -42,6 +58,24 @@
     .draw_distance = 1.0f, \
     .fxaa_mode = FXAA_ORIGINAL, \
     .smooth_gradients = 0, \
+    .aniso = 1,                                                                                     \
+    .hdr = 0,                                                                                   \
+    .hdr_peak = 1000.0f,                                                                        \
+    .hdr_game = 203.0f,                                                                         \
+    .hdr_ui = 203.0f,                                                                           \
+    .hdr_tonemap = HDR_TONEMAP_RENODRT,                                                         \
+    .hdr_gamma = HDR_GAMMA_22,                                                                  \
+    .hdr_exposure = 0.65f,                                                                      \
+    .hdr_highlights = 60.0f,                                                                    \
+    .hdr_shadows = 50.0f,                                                                       \
+    .hdr_contrast = 50.0f,                                                                      \
+    .hdr_saturation = 50.0f,                                                                    \
+    .hdr_highlight_saturation = 82.0f,                                                          \
+    .hdr_flare = 0.0f,                                                                          \
+    .hdr_bloom = 100.0f,                                                                        \
+    .hdr_scene = HDR_SCENE_DEFAULT,                                                             \
+    .hdr_format = HDR_FORMAT_AUTO,                                                              \
+    .hdr_analysis = 0,                                                                          \
     .dlss_nr = 0, \
     .nr_intensity = 0.5f, \
     .nr_runtime = NR_RUNTIME_AUTO, \
@@ -74,6 +108,11 @@
     .sync_small_monsters = 0, \
     .ldn_server = "", \
     .ldn_key = "", \
+    .ldn_direct = 1, \
+    .ldn_ryu_serve_port = 30456, \
+    .ldn_room_serve_port = 24872, \
+    .discord = 1, \
+    .discord_hunter = 1, \
     .ldn_friend_requests = 1, \
     .lag_compensation = 1, \
     .share_urgent = 1, \
@@ -84,6 +123,17 @@
     /* [Bonus Content] */ \
     .bonus_content = 1, \
     /* [Audio] */ \
+    .fix_walk_cycle = 1, \
+    .stick_deadzone = {39, 39}, \
+    .controller = "Auto", \
+    .pause_key = "Pause", \
+    .forge_key = "Insert", \
+    .title_back_exit = 1, \
+    .quest_hold_send = 1, \
+    .audio_output = AUDIO_OUT_STEREO, \
+    .backups_on = 1, \
+    .save_backups = 10, \
+    .backup_location = "", \
     .volume = 100, \
     .mute_in_background = 0, \
     /* [Application] */ \
@@ -96,6 +146,9 @@
 Config g_config = {CONFIG_DEFAULT_VALUES};
 Config config_defaults(void) { Config c = {CONFIG_DEFAULT_VALUES}; return c; }
 uint32_t g_render_size[2] = {1920, 1080};
+uint32_t g_render_host[2] = {1920, 1080};
+float g_rscale[2] = {1.0f, 1.0f};
+uint32_t g_gpu_pool_size = 0x35200000u;  // the game's GPU pool for render targets and textures (gen.py PATCHES)
 float g_render_aspect = 16.0f / 9.0f;
 float g_fov_scale = 1.0f;
 uint32_t g_ui_size[2] = {1280, 720};
@@ -107,6 +160,11 @@ static const char DEFAULT_INI[] =
     "; MHGU Recomp settings. Delete this file to reset to default settings, the file is regenerated.\n"
     "\n"
     "[Graphics]\n"
+    "; UI lettering and village walking animation fixes.\n"
+    "FixKerning = On\n"
+    "FixWalkCycle = On\n"
+    "BoldText = Off\n"
+    "\n"
     "; Fullscreen, Windowed, Borderless\n"
     "Mode = Borderless\n"
     "\n"
@@ -245,6 +303,12 @@ static const char DEFAULT_INI[] =
     "; Default: 1.0\n"
     "DrawDistance = 1.0\n"
     "\n"
+    "; Keeps textures sharp at slanted viewing angles in 3D.\n"
+    "; Off uses the game's sampler settings.\n"
+    "; Off, 2x, 4x, 8x, 16x\n"
+    "; Default: Off\n"
+    "AnisotropicFiltering = Off\n"
+    "\n"
     "; Renders the picture with 16 bits per colour instead of 8, so dark skies and soft glows show no colour bands.\n"
     "; Costs GPU time: about 1 ms a frame at 1600x1000, more at higher resolutions\n"
     "; Default: Off\n"
@@ -268,6 +332,14 @@ static const char DEFAULT_INI[] =
     "\n"
     "\n"
     "[Controls]\n"
+    "; Stick dead zones (percent), controller choice and host shortcuts.\n"
+    "LeftStickDeadzone = 39\n"
+    "RightStickDeadzone = 39\n"
+    "Controller = Auto\n"
+    "PauseKey = Pause\n"
+    "ForgeMenuKey = Insert\n"
+    "TitleBackExit = On\n"
+    "\n"
     "; Controller face button layout. Set to \"Label\" to reverse A/B and X/Y on XBox controllers to match the button prompts (not recommended)\n"
     "; Position, Label\n"
     "; Default: Position\n"
@@ -307,6 +379,17 @@ static const char DEFAULT_INI[] =
     "; Default: /\n"
     "ChatKey = /\n"
     "\n"
+    "; Pause/Suspend: the key that pauses the game and resumes it (Esc and Enter resume it too). Offline only: not in a\n"
+    "; hub or with Hunter Search, and not while the game saves. A key's name as the settings menu shows it, or nothing\n"
+    "; for none\n"
+    "; Default: Pause\n"
+    "PauseKey = Pause\n"
+    "\n"
+    "; The key that opens and closes the Forge menu (the Forge plugins' settings). Numpad 0 with Num Lock off counts as\n"
+    "; Insert. A key's name as the settings menu shows it, or nothing for none (the settings' Mods tab still opens it)\n"
+    "; Default: Insert\n"
+    "ForgeMenuKey = Insert\n"
+    "\n"
     "[Mouse]\n"
     "; Mouse sensitivity\n"
     "; Default: 1.0\n"
@@ -341,6 +424,51 @@ static const char DEFAULT_INI[] =
     "; Higher follows FPS changes faster. This smooths the frame-time estimate, not mouse velocity.\n"
     "FrameTimeSmoothing = 0.25\n"
     "\n"
+    "[HDR]\n"
+    "; HDR pauses temporal upscaling, neural rendering and frame generation. Their settings are kept.\n"
+    "; Default: Off\n"
+    "HDR = Off\n"
+    "\n"
+    "; The brightest level your display can show.\n"
+    "PeakBrightness = 1000\n"
+    "\n"
+    "; The brightness of white in the game picture.\n"
+    "GameBrightness = 203\n"
+    "\n"
+    "; The brightness of the HUD, menus and overlays.\n"
+    "UIBrightness = 203\n"
+    "\n"
+    "; RenoDRT rolls highlights smoothly toward the display peak.\n"
+    "ToneMapper = RenoDRT\n"
+    "\n"
+    "; Choose sRGB (Off), gamma 2.2 or BT.1886.\n"
+    "GammaCorrection = 2.2\n"
+    "\n"
+    "; Changes the picture brightness before tone mapping.\n"
+    "Exposure = 0.65\n"
+    "\n"
+    "; HDR colour grading. A value of 50 keeps the game's original setting.\n"
+    "Highlights = 60\n"
+    "Shadows = 50\n"
+    "Contrast = 50\n"
+    "Saturation = 50\n"
+    "HighlightSaturation = 82\n"
+    "\n"
+    "; Raises the darkest parts of the picture.\n"
+    "Flare = 0\n"
+    "\n"
+    "; Sets the strength of the glow around bright lights.\n"
+    "Bloom = 100\n"
+    "\n"
+    "; Keeps the scene's highlights in floating-point render targets.\n"
+    "UnclampedScene = " HDR_SCENE_DEFAULT_INI "\n"
+    "\n"
+    "; Auto prefers HDR10 and falls back to scRGB when available.\n"
+    "HDRFormat = Auto\n"
+    "\n"
+    "; Shows measured brightness, colour gamut and a waveform.\n"
+    "Analysis = Off\n"
+    "\n"
     "[Multiplayer]\n"
     "; Which port to host/join hubs on (TCP and UDP)\n"
     "; Default: 39500\n"
@@ -362,10 +490,14 @@ static const char DEFAULT_INI[] =
     "; Default:\n"
     "Key =\n"
     "\n"
+    "; Send hub game traffic directly when both players allow it. They can see each other's IP address. Otherwise use the hub server.\n"
+    "Direct = On\n"
+    "\n"
     "; Sync small monsters between players in multiplayer.\n"
     "; Default: Off\n"
     "SyncSmallMonsters = Off\n"
     "; Use the attacking hunter's hit result when both clients enable this.\n"
+    "; Emulator players need the Lag Compensation Forge plugin.\n"
     "LagCompensation = On\n"
     "; Count an unlocked Urgent quest cleared as a guest in your own save.\n"
     "ShareUrgentCredit = On\n"
@@ -376,9 +508,48 @@ static const char DEFAULT_INI[] =
     "FriendOnlineNotices = Off\n"
     "FriendHubNotices = Off\n"
     "\n"
+    "; Run a local Ryujinx LDN server. Ryujinx players connect to this PC and search for hubs in Local Play.\n"
+    "RyuServe = Off\n"
+    "\n"
+    "; The TCP port Ryujinx players connect to. Default 30456.\n"
+    "RyuServePort = 30456\n"
+    "\n"
+    "; Run a local room for suyu, Eden and Citron. Their players join this PC's room and search for hubs.\n"
+    "RoomServe = Off\n"
+    "\n"
+    "; The UDP port room players connect to. Default 24872.\n"
+    "RoomServePort = 24872\n"
+    "\n"
+    "; Password of the hosted or joined room. Leave empty for no password.\n"
+    "RoomPassword = \n"
+    "\n"
+    "; A private Ryujinx group uses Ryujinx- followed by 8 hexadecimal digits. Leave empty for public lobbies.\n"
+    "RyuPassphrase = \n"
+    "\n"
+    "; Ryujinx LDN servers to search, separated by commas. Enter each as host or host:port.\n"
+    "RyuServers = \n"
+    "\n"
+    "; Ryujinx LDN server for hubs you create. Leave empty to use the local server when enabled.\n"
+    "RyuHost = \n"
+    "\n"
+    "; Emulator room to join while Local Play is open. Enter host or host:port.\n"
+    "RoomServer = \n"
+    "\n"
+    "; Make each hub you host available to players in the joined room.\n"
+    "RoomHost = Off\n"
+    "\n"
+    "; Your player name as displayed in the emulator room.\n"
+    "RoomName = \n"
+    "\n"
+    "; Show your current activity on your Discord profile while the Discord desktop app is running.\n"
+    "DiscordRichPresence = On\n"
+    "\n"
+    "; Include the hunter's name and rank in Discord activity.\n"
+    "DiscordShowHunter = On\n"
+    "\n"
     "[Monster HP]\n"
     "; Playercount-specific HP multipliers for monsters in Hub quests.\n"
-    "; Only affects large monster health.\n"
+    "; Scales large monster health and the HP of its breakable parts.\n"
     "; When joining a hub, the host's scaling settings are always used.\n"
     "; Default: 1.0\n"
     "1Player = 1.0\n"
@@ -406,6 +577,10 @@ static const char DEFAULT_INI[] =
     "BonusContent = On\n"
     "\n"
     "[Audio]\n"
+    "; Output: Stereo or 5.1. Leave Device empty to follow the system's default.\n"
+    "Output = Stereo\n"
+    "Device = \n"
+    "\n"
     "; Volume of the whole game\n"
     "; Between 0 (mute) and 100\n"
     "; Default: 100\n"
@@ -414,6 +589,16 @@ static const char DEFAULT_INI[] =
     "; Mute the game while its window is in the background (not focused)\n"
     "; Default: Off\n"
     "MuteInBackground = Off\n"
+    "\n"
+    "[Quest Rewards]\n"
+    "; Hold A or the left mouse button to send items to the Item Box.\n"
+    "HoldASend = On\n"
+    "\n"
+    "[Save Backups]\n"
+    "; Keep ten completed save_0 copies in the save folder's backups directory by default.\n"
+    "Backups = On\n"
+    "BackupsKept = 10\n"
+    "BackupLocation = \n"
     "\n"
     "[Application]\n"
     "; Experimental x64 JIT for interpreted guest code. Restart to apply.\n"
@@ -497,6 +682,25 @@ static int parse_factors(const char *v, float f[4]) {
     return *v ? 0 : n;
 }
 
+// A 3D camera's aspect (tools/gen.py PATCHES: the three callers of the perspective matrix that load a camera's). One
+// made for the screen (16:9) gets the picture's shape. On a picture narrower than 16:9 (16:10), a model preview's camera
+// (the Smithy's, made for its box in the HUD) has the shape of that box stretched to the taller picture: the renderer
+// (nvn/vulkan/exec.c ui_preview_map) records the shapes of the preview boxes it drew, and a camera of one of those shapes
+// gets the box's 16:9 shape instead, so the model is as big and as wide as at 16:9 (the renderer draws it in a box of
+// that shape, g_preview_cam_present says it can). Any other camera keeps its aspect.
+volatile float g_preview_box_aspect[4];
+volatile uint64_t g_preview_box_present[4], g_preview_cam_present;
+float camera_aspect(float a) {
+    if (a > 1.77f && a < 1.786f) return g_render_aspect;
+    if (g_render_aspect >= 16.0f / 9.0f - 0.01f) return a;
+    for (int i = 0; i < 4; i++)
+        if (g_preview_box_present[i] + 30 >= g_present_count && fabsf(a / g_preview_box_aspect[i] - 1.0f) < 0.001f) {
+            g_preview_cam_present = g_present_count;
+            return a * (16.0f / 9.0f) / g_render_aspect;
+        }
+    return a;
+}
+
 // The vertical field of view (radians) a camera of this aspect gets (tools/gen.py PATCHES: the three callers of the
 // perspective matrix that load a camera's). One made for the screen (its 16:9 aspect replaced with g_render_aspect)
 // gets the FOV factor and, on a picture narrower than 16:9 (16:10), the height that keeps 16:9's width (Vert+): more
@@ -544,6 +748,7 @@ static bool parse_aspect(const char *v, float *out) {
 #define ERR_FSR "Invalid FSR quality, provider, sharpness or reactive mask."
 #define ERR_NR "Invalid NR runtime, model preset, style, strength, mask or effect layers."
 #define ERR_NET "Invalid port or Join address list (no newlines, ';' or '#')."
+#define ERR_CROSSPLAY "Invalid emulator crossplay address, name or password (no newlines, ';' or '#')."
 #define ERR_SERVER "Invalid hub server or matchmaking key (no newlines, ';' or '#')."
 #define ERR_HP "HP factors must be 0.5-10."
 #define ERR_VILLAGE "Invalid village HP or quest override count."
@@ -552,11 +757,13 @@ static bool parse_aspect(const char *v, float *out) {
 #define ERR_ICONS "Invalid button icon layout."
 #define ERR_LANGUAGE "Invalid menu language."
 #define ERR_UPDATES "Invalid update setting."
+#define ERR_HDR "Invalid HDR setting."
 #define ERR_DRAW "Draw distance must be 0-10 (0: no limit)."
 #define ERR_MOUSE_CONVERSION "Mouse conversion: window 1-50 ms, full-stick speed 100-100000, deadzone 0-0.95, cutoff 0-0.1, frame-time smoothing 0.01-1."
 #define F(x) offsetof(Config, x)
 #define ON_OFF(section, key, field, restart) {section, key, SET_BOOL, F(field), 0, 0, 0, NULL, NULL, restart, ERR_TOGGLE}
 static const int anchor_values[] = {UI_CENTER, UI_21_9, UI_32_9, UI_EDGES}, msaa_values[] = {1, 2, 4, 8};
+static const int aniso_values[] = {1, 2, 4, 8, 16};
 static const int nr_preset_values[] = {NR_PRESET_A, NR_PRESET_B};
 const ConfigSetting g_settings[] = {
     {"Graphics", "Mode", SET_CHOICE, F(display_mode), 0, 0, 0,
@@ -591,13 +798,35 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Graphics", "NRAutoMask", nr_auto_mask, false),
     {"Graphics", "NRLayers", SET_INT, F(nr_layers), 0, 1, 5, NULL, NULL, false, ERR_NR},
     {"Graphics", "DrawDistance", SET_FLOAT, F(draw_distance), 0, 0.0f, 10.0f, NULL, NULL, false, ERR_DRAW},
+    {"Graphics", "AnisotropicFiltering|Anisotropy|AF", SET_CHOICE, F(aniso), 0, 0, 0, "Off|none|0|1|1x,2x|2,4x|4,8x|8,16x|16",
+     aniso_values, false, ERR_MISC},
     ON_OFF("Graphics", "SmoothGradients", smooth_gradients, false),
     {"Graphics", "FPS|FrameRate", SET_INT, F(fps), 0, 30, 240, NULL, NULL, false, ERR_MISC},
     ON_OFF("Graphics", "VSync", vsync, false),
     ON_OFF("Graphics", "ShaderPrewarm", shader_prewarm, false),
     ON_OFF("Graphics", "LoadingIndicator", loading_indicator, false),
+    ON_OFF("HDR", "HDR", hdr, false),
+    {"HDR", "PeakBrightness", SET_FLOAT, F(hdr_peak), 0, 80.0f, 10000.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "GameBrightness", SET_FLOAT, F(hdr_game), 0, 48.0f, 500.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "UIBrightness", SET_FLOAT, F(hdr_ui), 0, 48.0f, 500.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "ToneMapper", SET_CHOICE, F(hdr_tonemap), 0, 0, 0, "Vanilla|sdr,None|off|untonemapped,RenoDRT|reno|neutwo", NULL, false, ERR_HDR},
+    {"HDR", "GammaCorrection", SET_CHOICE, F(hdr_gamma), 0, 0, 0, "Off|srgb,2.2|22|gamma22,BT.1886|bt1886|2.4|24", NULL, false, ERR_HDR},
+    {"HDR", "Exposure", SET_FLOAT, F(hdr_exposure), 0, 0.0f, 2.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Highlights", SET_FLOAT, F(hdr_highlights), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Shadows", SET_FLOAT, F(hdr_shadows), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Contrast", SET_FLOAT, F(hdr_contrast), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Saturation", SET_FLOAT, F(hdr_saturation), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "HighlightSaturation", SET_FLOAT, F(hdr_highlight_saturation), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Flare", SET_FLOAT, F(hdr_flare), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    {"HDR", "Bloom", SET_FLOAT, F(hdr_bloom), 0, 0.0f, 100.0f, NULL, NULL, false, ERR_HDR},
+    ON_OFF("HDR", "UnclampedScene", hdr_scene, false),
+    ON_OFF("HDR", "Analysis", hdr_analysis, false),
+    {"HDR", "HDRFormat", SET_CHOICE, F(hdr_format), 0, 0, 0, "Auto,HDR10|pq,scRGB|fp16", NULL, false, ERR_HDR},
     {"Controls", "FaceButtons", SET_CHOICE, F(face_buttons), 0, 0, 0, "Position|positional|nintendo,Label|labels|xbox",
      NULL, false, ERR_MISC},
+    {"Controls", "LeftStickDeadzone", SET_INT, F(stick_deadzone[0]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
+    {"Controls", "RightStickDeadzone", SET_INT, F(stick_deadzone[1]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
+    {"Controls", "Controller", SET_TEXT, F(controller), sizeof g_config.controller, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "MenuConfirm", SET_CHOICE, F(menu_confirm), 0, 0, 0, "Original,South,East", NULL, false, ERR_CONFIRM},
     ON_OFF("Controls", "BackgroundInput", background_input, false),
     {"Controls", "ComboInputWindow", SET_CHOICE, F(combo_window), 0, 0, 0, "Lenient,Strict", NULL, false, ERR_MISC},
@@ -620,9 +849,24 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Multiplayer", "LagCompensation", lag_compensation, false),
     ON_OFF("Multiplayer", "ShareUrgentCredit", share_urgent, false),
     ON_OFF("Multiplayer", "ShareDeviantCredit", share_deviant, false),
+    ON_OFF("Multiplayer", "Direct", ldn_direct, false),
     ON_OFF("Multiplayer", "FriendRequests", ldn_friend_requests, false),
     ON_OFF("Multiplayer", "FriendOnlineNotices", ldn_friend_online_notices, false),
     ON_OFF("Multiplayer", "FriendHubNotices", ldn_friend_hub_notices, false),
+    // (crossplay: runtime/net reads these from g_config, so a change takes effect at the next start)
+    {"Multiplayer", "RyuServers", SET_TEXT, F(ldn_ryu_servers), sizeof g_config.ldn_ryu_servers, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    {"Multiplayer", "RyuHost", SET_TEXT, F(ldn_ryu_host), sizeof g_config.ldn_ryu_host, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    {"Multiplayer", "RyuPassphrase", SET_TEXT, F(ldn_ryu_pass), sizeof g_config.ldn_ryu_pass, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    {"Multiplayer", "RoomServer", SET_TEXT, F(ldn_room_server), sizeof g_config.ldn_room_server, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    {"Multiplayer", "RoomPassword", SET_TEXT, F(ldn_room_pass), sizeof g_config.ldn_room_pass, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    {"Multiplayer", "RoomName", SET_TEXT, F(ldn_room_nick), sizeof g_config.ldn_room_nick, 0, 0, NULL, NULL, true, ERR_CROSSPLAY},
+    ON_OFF("Multiplayer", "RoomHost", ldn_room_host, true),
+    ON_OFF("Multiplayer", "RyuServe", ldn_ryu_serve, true),
+    {"Multiplayer", "RyuServePort", SET_INT, F(ldn_ryu_serve_port), 0, 0, 65535, NULL, NULL, true, ERR_NET},
+    ON_OFF("Multiplayer", "RoomServe", ldn_room_serve, true),
+    {"Multiplayer", "RoomServePort", SET_INT, F(ldn_room_serve_port), 0, 0, 65535, NULL, NULL, true, ERR_NET},
+    ON_OFF("Multiplayer", "DiscordRichPresence|RichPresence", discord, false),
+    ON_OFF("Multiplayer", "DiscordShowHunter|ShowHunter", discord_hunter, false),
     ON_OFF("Application", "JIT", jit, true),
     {"Monster HP", "1Player|1Players", SET_FACTOR, F(hp.scale[0]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
     {"Monster HP", "2Players|2Player", SET_FACTOR, F(hp.scale[1]), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_HP},
@@ -631,6 +875,18 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Village Quests", "VillageQuestsInHub", village_in_hub, false),
     {"Village Quests", "HubHP", SET_FACTOR, F(hp.village), 0, HP_VILLAGE_MIN, HP_SCALE_MAX, NULL, NULL, false, ERR_VILLAGE},
     ON_OFF("Bonus Content", "BonusContent", bonus_content, false),
+    ON_OFF("Graphics", "FixKerning", fix_kerning, false),
+    ON_OFF("Graphics", "FixWalkCycle", fix_walk_cycle, true),
+    ON_OFF("Graphics", "BoldText", bold_text, false),
+    ON_OFF("Controls", "TitleBackExit", title_back_exit, false),
+    {"Controls", "PauseKey", SET_TEXT, F(pause_key), sizeof g_config.pause_key, 0, 0, NULL, NULL, false, ERR_MISC},
+    {"Controls", "ForgeMenuKey", SET_TEXT, F(forge_key), sizeof g_config.forge_key, 0, 0, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Quest Rewards", "HoldASend", quest_hold_send, false),
+    {"Audio", "Output", SET_CHOICE, F(audio_output), 0, 0, 0, "Stereo|2.0,5.1|surround|5.1surround", NULL, false, ERR_MISC},
+    {"Audio", "Device", SET_TEXT, F(audio_device), sizeof g_config.audio_device, 0, 0, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Save Backups", "Backups", backups_on, false),
+    {"Save Backups", "BackupsKept", SET_INT, F(save_backups), 0, 1, 100, NULL, NULL, false, ERR_MISC},
+    {"Save Backups", "BackupLocation", SET_TEXT, F(backup_location), sizeof g_config.backup_location, 0, 0, NULL, NULL, true, "Invalid backup folder."},
     {"Audio", "Volume", SET_INT, F(volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Audio", "MuteInBackground", mute_in_background, false),
     ON_OFF("Application", "ConfirmExit", confirm_exit, false),
@@ -1045,7 +1301,12 @@ void config_load(void) {
     if (getenv("MHGU_HIDDEN")) g_config.display_mode = DISPLAY_WINDOWED;
     if ((e = getenv("MHGU_MSAA"))) g_config.msaa = atoi(e) >= 8 ? 8 : atoi(e) >= 4 ? 4 : atoi(e) >= 2 ? 2 : 1;
     if ((e = getenv("MHGU_FXAA"))) g_config.fxaa = atoi(e) != 0;
+    if ((e = getenv("MHGU_HDR"))) g_config.hdr = atoi(e) != 0;
+    if ((e = getenv("MHGU_AF"))) g_config.aniso = atoi(e) >= 16 ? 16 : atoi(e) >= 8 ? 8 : atoi(e) >= 4 ? 4 : atoi(e) >= 2 ? 2 : 1;
     if ((e = getenv("MHGU_RT16"))) g_config.smooth_gradients = atoi(e) != 0;
+    if ((e = getenv("MHGU_FIX_WALK")) && *e) g_config.fix_walk_cycle = atoi(e) != 0;
+    if ((e = getenv("MHGU_FIX_KERNING"))) g_config.fix_kerning = atoi(e) != 0;
+    if ((e = getenv("MHGU_BOLD_TEXT"))) g_config.bold_text = atoi(e) != 0;
     if ((e = getenv("MHGU_BACKGROUND_INPUT"))) g_config.background_input = atoi(e) != 0;
     if ((e = getenv("MHGU_PAD_POSITIONAL"))) g_config.face_buttons = atoi(e) ? FACE_POSITION : FACE_LABEL;
     if ((e = getenv("MHGU_LDN_PORT")) && atoi(e) > 0) g_config.ldn_port = atoi(e);
@@ -1053,6 +1314,10 @@ void config_load(void) {
     if ((e = getenv("MHGU_LDN_JOIN"))) snprintf(g_config.ldn_join, sizeof g_config.ldn_join, "%s", e);
     if ((e = getenv("MHGU_LDN_SERVER"))) snprintf(g_config.ldn_server, sizeof g_config.ldn_server, "%s", e);
     if ((e = getenv("MHGU_LDN_KEY"))) snprintf(g_config.ldn_key, sizeof g_config.ldn_key, "%s", e);
+    if ((e = getenv("MHGU_LDN_DIRECT"))) g_config.ldn_direct = atoi(e) != 0;
+    if ((e = getenv("MHGU_LDN_RYU"))) snprintf(g_config.ldn_ryu_servers, sizeof g_config.ldn_ryu_servers, "%s", e);
+    if ((e = getenv("MHGU_LDN_RYU_HOST"))) snprintf(g_config.ldn_ryu_host, sizeof g_config.ldn_ryu_host, "%s", e);
+    if ((e = getenv("MHGU_LDN_ROOM"))) snprintf(g_config.ldn_room_server, sizeof g_config.ldn_room_server, "%s", e);
     if ((e = getenv("MHGU_ASPECT"))) parse_aspect(e, &g_config.aspect_ratio);
     if ((e = getenv("MHGU_FOV")) && strtof(e, NULL) >= 0.5f && strtof(e, NULL) <= 2.0f) g_config.fov = strtof(e, NULL);
     if ((e = getenv("MHGU_UI_ANCHOR"))) config_parse(config_setting("UIAnchor"), e, &g_config);
@@ -1065,7 +1330,6 @@ void config_load(void) {
     if ((e = getenv("MHGU_FSR_ANIMSURF"))) g_config.fsr_animsurf = atoi(e) != 0;
     if ((e = getenv("MHGU_FSR_SHARPNESS")) && strtof(e, NULL) >= 0.0f && strtof(e, NULL) <= 1.0f) g_config.fsr_sharpness = strtof(e, NULL);
     if ((e = getenv("MHGU_FSR_REACTIVE")) && strtof(e, NULL) >= 0.0f && strtof(e, NULL) <= 1.0f) g_config.fsr_reactive = strtof(e, NULL);
-
     int tw = g_config.width, th = g_config.height;  // (Borderless shows the image at the desktop size)
     if (g_config.display_mode == DISPLAY_BORDERLESS) tw = tw < desktop_w ? tw : desktop_w, th = th < desktop_h ? th : desktop_h;
     // The picture's shape: the window's or AspectRatio's, at least 16:10. The game lays its HUD out for 16:9, which
@@ -1115,9 +1379,46 @@ void config_load(void) {
             "%.2f\n", upscaler, g_config.fsr && g_config.fsr_upscaler == FSR_UP_DLSS && g_config.fsr_quality == FSR_NATIVE ? "DLAA" : names[g_config.fsr ? g_config.fsr_quality : FSR_NATIVE], r, w, h, g_fsr_output[0], g_fsr_output[1], g_config.fsr_sharpness,
             g_fsr_lod_bias);
     }
+    // Keep the guest's GPU pool sized for its 1080-line targets in native high-resolution rendering.
+    bool rscale = !config_temporal() && h > 1080 && !getenv("MHGU_NO_RSCALE");
+    if (!rscale) {  // The game's 2.5 GB heap fits its GPU pool (below) grown by ~665 MB at most (4800x2700 played; 5120x2880, +774:
+        // "out of command memory" before the town). Larger render sizes never worked: their targets alone are more than
+        // the pool. Keep the shape, lower the size to what fits with 640 MB.
+        const uint64_t max_px = 1920ull * 1080ull + (640ull << 20) / 64;
+        uint64_t px = (uint64_t)w * (uint64_t)h;
+        if (px > max_px) {
+            double s = sqrt((double)max_px / (double)px);
+            int ow = w, oh = h;
+            fit_aspect((int)(w * s), (int)(h * s), aspect, &w, &h);
+            while ((uint64_t)w * (uint64_t)h > max_px) fit_aspect(w - 8, h - 8, aspect, &w, &h);
+            LOG("[config] 3D resolution %dx%d is more than the game's memory holds: using %dx%d\n", ow, oh, w, h);
+            if (g_config.fsr && !getenv("MHGU_FSR_LODBIAS")) g_fsr_lod_bias = log2f((float)w / (float)g_fsr_output[0]);
+        }
+    } else if (w > 16384 || h > 16384) {  // (the largest image GPUs make)
+        int ow = w, oh = h;
+        fit_aspect(w < 16384 ? w : 16384, h < 16384 ? h : 16384, aspect, &w, &h);
+        LOG("[config] 3D resolution %dx%d is larger than the GPU's images: using %dx%d\n", ow, oh, w, h);
+    }
+    int gw = w, gh = h;
+    if (rscale) fit_aspect(w, 1080, aspect, &gw, &gh);
     g_config.render_w = w, g_config.render_h = h;
-    g_render_size[0] = (uint32_t)w;
-    g_render_size[1] = (uint32_t)h;
+    g_render_host[0] = (uint32_t)w, g_render_host[1] = (uint32_t)h;
+    g_render_size[0] = (uint32_t)gw;
+    g_render_size[1] = (uint32_t)gh;
+    g_rscale[0] = (float)w / (float)gw, g_rscale[1] = (float)h / (float)gh;
+    if (rscale) LOG("[config] resolution scaling: the game renders %dx%d, its picture is made %dx%d (x%.3f)\n", gw, gh, w, h,
+                    g_rscale[1]);
+    {   // The game's screen-sized targets come out of its 848 MB GPU pool: ~59 bytes a pixel (measured at 720p to
+        // 4320x2430). Above the Switch's 1920x1080 the pool grows by that much (64 a pixel), so what's left for
+        // textures stays as on the Switch; at 4320x2430 the pool was otherwise too full for a boss demo's 5.6 MB
+        // texture, and the game copied it to address 0 over its own code. (With resolution scaling only a picture wider
+        // than 16:9 is more pixels than that.)
+        uint64_t px = (uint64_t)gw * (uint64_t)gh, base = 1920ull * 1080ull;
+        uint64_t size = 0x35200000ull + (px > base ? ((px - base) * 64 + 0xfffff) & ~0xfffffull : 0);
+        g_gpu_pool_size = (uint32_t)size;
+        if (px > base) LOG("[config] GPU memory pool %u MB (848 + %u for the render size)\n", (unsigned)(size >> 20),
+                           (unsigned)((size - 0x35200000ull) >> 20));
+    }
     g_render_aspect = aspect;
     g_fov_scale = g_config.fov;
 
@@ -1135,11 +1436,11 @@ void config_load(void) {
     config_runtime_init(&g_config);
 
     static const char *const modes[] = {"windowed", "fullscreen", "borderless"};
-    LOG("[config] %s: %s %dx%d, 3D %dx%d (shape %.3f, FOV x%.2f, HUD %.3f wide), %d fps, vsync %s, MSAA %dx, FXAA %s, "
+    LOG("[config] %s: %s %dx%d, 3D %dx%d (shape %.3f, FOV x%.2f, HUD %.3f wide), %d fps, vsync %s, MSAA %dx, FXAA %s, AF %dx, "
         "face buttons by %s, controller %s in the background\n", path, modes[g_config.display_mode], g_config.width,
         g_config.height, g_config.render_w, g_config.render_h, g_render_aspect, g_fov_scale, g_ui_anchor_aspect,
         g_config.fps, g_config.vsync ? "on" : "off",
-        g_config.msaa, g_config.fxaa ? "on" : "off", g_config.face_buttons == FACE_LABEL ? "label" : "position",
+        g_config.msaa, g_config.fxaa ? "on" : "off", g_config.aniso, g_config.face_buttons == FACE_LABEL ? "label" : "position",
         g_config.background_input ? "on" : "off");
     const HpScale *hp = &g_config.hp;
     LOG("[config] monster HP in Hub quests: x%.2f / %.2f / %.2f / %.2f for 1-4 hunters, %d quest(s) set apart\n",

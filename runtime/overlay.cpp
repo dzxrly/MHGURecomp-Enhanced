@@ -1,3 +1,5 @@
+#include "platform.h"
+#include "pause.h"
 // Forge's ImGui overlay: its "forge" window (About, Loaded Plugins, Plugin UI: each plugin's settings) and whatever
 // plugins draw every frame. On the console Forge draws it with its own NVN renderer onto the image about to be shown;
 // here Dear ImGui's Vulkan backend draws it into the window image, over the game (runtime/nvn/vulkan/device.c).
@@ -14,6 +16,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -30,6 +33,7 @@ static void ImGui_ImplVulkan_UpdateTexture(ImTextureData *) {}
 #endif
 
 #include "config.h"
+#include "hdr_stats.h"
 #include "forge.h"
 #include "menu_confirm.h"
 #include "overlay.h"
@@ -37,13 +41,16 @@ static void ImGui_ImplVulkan_UpdateTexture(ImTextureData *) {}
 #include "settings_panel.h"
 #include "settings_locale.h"
 #include "settings_input.h"
+#include "log.h"
 
-#define LOG(...) fprintf(stderr, __VA_ARGS__)
+#define LOG(...) rt_log(__VA_ARGS__)
 
 extern "C" {
 void vk_lock(void);
 void vk_unlock(void);
 SDL_Window *ui_window(void);
+bool host_input_mouse_free(void);
+bool romfs_mods_progress(int *done, int *total);
 }
 
 static std::atomic<bool> g_enabled, g_ready, g_open;
@@ -52,7 +59,6 @@ static bool g_pad_fresh;
 static std::mutex g_frame_lock;
 static std::atomic<bool> g_gamepad_input;
 static SettingsInput g_settings_input;
-static int g_menu_key;
 static float g_font_size;
 static ImGuiStyle g_base_style;  // (unscaled; scaled copies follow the window's height)
 static float g_scale;
@@ -142,7 +148,7 @@ static void set_open(bool open) {
     g_open = open || g_settings_open;
     SDL_Window *w = ui_window();
     if (g_open) SDL_ShowCursor();  // (full screen hides it: runtime/ui.c)
-    else if (w && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN)) SDL_HideCursor();
+    else if (w && !host_input_mouse_free() && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN)) SDL_HideCursor();
     Ev e = {};
     e.kind = Ev::CLEAR;  // (keys and buttons held as it opens or closes: released)
     queue(e);
@@ -175,6 +181,27 @@ void overlay_menu_chord(void) {
     overlay_toggle_settings();
 }
 
+static bool is_menu_key(const SDL_KeyboardEvent &k) {
+    int key = config_live_forge_key();
+    if (!key)
+        return false;
+    if ((int)k.scancode == key)
+        return true;
+    if (k.mod & SDL_KMOD_NUM)
+        return false;
+    static const struct { SDL_Scancode pad, nav; } pads[] = {
+        {SDL_SCANCODE_KP_0, SDL_SCANCODE_INSERT},   {SDL_SCANCODE_KP_PERIOD, SDL_SCANCODE_DELETE},
+        {SDL_SCANCODE_KP_7, SDL_SCANCODE_HOME},     {SDL_SCANCODE_KP_1, SDL_SCANCODE_END},
+        {SDL_SCANCODE_KP_9, SDL_SCANCODE_PAGEUP},   {SDL_SCANCODE_KP_3, SDL_SCANCODE_PAGEDOWN},
+        {SDL_SCANCODE_KP_8, SDL_SCANCODE_UP},       {SDL_SCANCODE_KP_2, SDL_SCANCODE_DOWN},
+        {SDL_SCANCODE_KP_4, SDL_SCANCODE_LEFT},     {SDL_SCANCODE_KP_6, SDL_SCANCODE_RIGHT},
+    };
+    for (const auto &p : pads)
+        if (k.scancode == p.pad)
+            return (int)p.nav == key;
+    return false;
+}
+
 bool overlay_event(const SDL_Event *e) {
     if (!g_enabled) return false;
     settings_input_event(&g_settings_input, e);
@@ -184,7 +211,7 @@ bool overlay_event(const SDL_Event *e) {
         overlay_toggle_settings();
         return true;
     }
-    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && (int)e->key.scancode == g_menu_key) {
+    if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && is_menu_key(e->key)) {
         set_open(!g_forge_open);
         return true;
     }
@@ -391,7 +418,7 @@ static void forge_style(ImGuiStyle &style) {  // Forge's own (source/forge/graph
     c[ImGuiCol_NavWindowingDimBg] = c[ImGuiCol_ModalWindowDimBg] = dim;
 }
 
-void overlay_init(const char *font_path, float font_size, int menu_key) {
+void overlay_init(const char *font_path, float font_size) {
 #ifdef MHGU_NULL_BACKEND
     return;
 #endif
@@ -423,7 +450,8 @@ void overlay_init(const char *font_path, float font_size, int menu_key) {
     ImFontConfig cfg;
     cfg.SizePixels = g_font_size;
     cfg.Flags |= ImFontFlags_NoLoadError;
-    ImFont *font = font_path ? io.Fonts->AddFontFromFileTTF(font_path, g_font_size, &cfg) : nullptr;
+    char utf8_font[1400];
+    ImFont *font = font_path ? io.Fonts->AddFontFromFileTTF(plat_utf8_path(font_path, utf8_font, sizeof utf8_font), g_font_size, &cfg) : nullptr;
     const bool custom_font = font != nullptr;
     // Keep a Forge font's glyphs first, then fill its gaps with the bundled font. ImGui's texture-aware
     // backend rasterizes only the glyphs used; no fixed Chinese range or full CJK atlas is needed.
@@ -452,32 +480,62 @@ void overlay_init(const char *font_path, float font_size, int menu_key) {
     forge_style(ImGui::GetStyle());
     ImGui::GetStyle().FontSizeBase = g_font_size;
     g_base_style = ImGui::GetStyle();
-    g_menu_key = menu_key;
     g_enabled = true;
     LOG("[forge] ImGui %s overlay: %s opens the menu (font %s, %.0f px)\n", IMGUI_VERSION,
-        SDL_GetScancodeName((SDL_Scancode)menu_key),
+        SDL_GetScancodeName((SDL_Scancode)config_live_forge_key()),
         custom_font ? font_path : (!multilingual_font.empty() ? multilingual_font.c_str() : "ImGui's"), g_font_size);
 }
 
 // ------------------------------------------------------------------ notices (any thread -> game thread)
-// A few seconds at the top of the screen, menus open or not (runtime/net/ldn.c: the hub server's failures). Drawn on
-// the foreground draw list: over every window, taking no input or focus.
+// A few seconds at the top of the screen, menus open or not (runtime/net/ldn.c: the hub server's failures, friends).
+// Drawn on the foreground draw list: over every window, taking no input or focus. They queue: one at a time, each for
+// its own time from when it is first drawn (NOTICE_MS unless given; a loading screen doesn't use it up), the same one
+// not twice in the queue, at most NOTICES_MAX waiting (the oldest waiting one goes).
+struct Notice {
+    std::string title, text;
+    uint64_t shown;  // when it was first drawn (SDL_GetTicksNS); 0: not yet
+    uint64_t ns;     // how long it stays, fade-out included
+};
 static std::mutex g_notice_lock;
-static std::string g_notice_title, g_notice_text;
-static uint64_t g_notice_ns;  // when it came (SDL_GetTicksNS); 0: none
-static const uint64_t NOTICE_NS = 7000000000ull;
+static std::deque<Notice> g_notices;
+static const uint32_t NOTICE_MS = 7000;
+static const size_t NOTICES_MAX = 6;
 
-void overlay_notice(const char *title, const char *text) {
+static Notice notice_make(const char *title, const char *text, uint32_t ms) {
+    return Notice{title ? title : "", text ? text : "", 0, (uint64_t)std::max<uint32_t>(ms, 1000) * 1000000ull};
+}
+
+void overlay_notice(const char *title, const char *text) { overlay_notice_for(title, text, NOTICE_MS); }
+void overlay_notice_for(const char *title, const char *text, uint32_t ms) {
     std::lock_guard<std::mutex> l(g_notice_lock);
-    g_notice_title = title ? title : "";
-    g_notice_text = text ? text : "";
-    g_notice_ns = std::max<uint64_t>(SDL_GetTicksNS(), 1);
+    Notice n = notice_make(title, text, ms);
+    for (const Notice &q : g_notices)
+        if (q.title == n.title && q.text == n.text) return;
+    if (g_notices.size() >= NOTICES_MAX) g_notices.erase(g_notices.begin() + 1);  // (not the one on screen)
+    g_notices.push_back(std::move(n));
+}
+
+// As overlay_notice_for, but a notice with the same title is replaced (screenshots taken one after another: the
+// latest one's, not a queue of them). One on screen keeps its place and shows the new text for its full time again.
+void overlay_notice_replace(const char *title, const char *text, uint32_t ms) {
+    std::lock_guard<std::mutex> l(g_notice_lock);
+    Notice n = notice_make(title, text, ms);
+    if (!g_notices.empty() && g_notices.front().title == n.title && g_notices.front().shown) {
+        Notice &f = g_notices.front();
+        uint64_t now = SDL_GetTicksNS(), in = 150000000ull;  // (already faded in: no new fade-in)
+        f.text = n.text, f.ns = n.ns, f.shown = std::max<uint64_t>(now > in ? now - in : 1, 1);
+        return;
+    }
+    for (auto it = g_notices.begin(); it != g_notices.end();)
+        it = it->title == n.title ? g_notices.erase(it) : it + 1;
+    if (g_notices.size() >= NOTICES_MAX) g_notices.erase(g_notices.begin() + 1);
+    g_notices.push_back(std::move(n));
 }
 
 static bool notice_due(uint64_t now) {
     std::lock_guard<std::mutex> l(g_notice_lock);
-    if (g_notice_ns && now - g_notice_ns >= NOTICE_NS) g_notice_ns = 0;
-    return g_notice_ns != 0;
+    if (!g_notices.empty() && g_notices.front().shown && now - g_notices.front().shown >= g_notices.front().ns) g_notices.pop_front();
+    return !g_notices.empty();
 }
 
 static void draw_performance_overlay(const PerformanceOverlay &cfg, float scale) {
@@ -512,13 +570,15 @@ static void draw_performance_overlay(const PerformanceOverlay &cfg, float scale)
 
 static void draw_notice(uint64_t now, float scale) {
     std::string title, text;
-    uint64_t at;
+    uint64_t at, duration;
     {
         std::lock_guard<std::mutex> l(g_notice_lock);
-        if (!g_notice_ns) return;
-        title = g_notice_title, text = g_notice_text, at = g_notice_ns;
+        if (g_notices.empty()) return;
+        Notice &n = g_notices.front();
+        if (!n.shown) n.shown = std::max<uint64_t>(now, 1);
+        title = n.title, text = n.text, at = n.shown, duration = n.ns;
     }
-    float age = (now - at) / 1e9f, alpha = std::clamp(std::min(age / .15f, (NOTICE_NS / 1e9f - age) / .5f), 0.f, 1.f);
+    float age = (now - at) / 1e9f, alpha = std::clamp(std::min(age / .15f, (duration / 1e9f - age) / .5f), 0.f, 1.f);
     auto color = [alpha](float r, float g, float b, float a) {
         return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a * alpha));
     };
@@ -588,6 +648,23 @@ static float loading_alpha(uint64_t now) {
     return loading_fade ? std::max(0.0f, 1.0f - (now - loading_fade) / 400000000.0f) : 1.0f;
 }
 
+// Pause/Suspend (runtime/pause.h): the held picture dimmed, PAUSED in the middle. Behind every window (the settings
+// menu, Forge's), which stay usable meanwhile.
+static void draw_paused() {
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImDrawList *dl = ImGui::GetBackgroundDrawList();
+    ImVec2 p0 = vp->Pos, p1(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+    dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 140));
+    const char *text = settings_text(config_language(), "PAUSED");
+    ImFont *font = ImGui::GetFont();
+    float size = std::max(vp->Size.y * .075f, 24.f);  // (a fixed share of the window's height)
+    ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0, text);
+    ImVec2 at(p0.x + (vp->Size.x - ts.x) * .5f, p0.y + (vp->Size.y - ts.y) * .5f);
+    float sh = std::max(size * .05f, 1.f);
+    dl->AddText(font, size, ImVec2(at.x + sh, at.y + sh), IM_COL32(0, 0, 0, 200), text);
+    dl->AddText(font, size, at, IM_COL32(255, 255, 255, 255), text);
+}
+
 static void draw_loading(uint64_t now, float scale, float alpha) {
     auto color = [alpha](float r, float g, float b, float a) {
         return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a * alpha));
@@ -596,7 +673,13 @@ static void draw_loading(uint64_t now, float scale, float alpha) {
     const char *title = settings_text(lang, "Loading");
     char progress[128] = "";
     uint64_t done, total;
-    if (shader_prewarm_progress(&done, &total) && total)
+    int mods_done, mods_total;
+    if (romfs_mods_progress(&mods_done, &mods_total)) {
+        if (mods_total)
+            snprintf(progress, sizeof progress, "%s  %d / %d", settings_text(lang, "Loading mods"), mods_done, mods_total);
+        else
+            snprintf(progress, sizeof progress, "%s  %d", settings_text(lang, "Scanning mods"), mods_done);
+    } else if (shader_prewarm_progress(&done, &total) && total)
         snprintf(progress, sizeof progress, "%s  %llu / %llu", settings_text(lang, "Compiling shaders"),
                  (unsigned long long)done, (unsigned long long)total);
     ImVec2 title_size = ImGui::CalcTextSize(title), detail = ImGui::CalcTextSize(progress);
@@ -615,8 +698,75 @@ static void draw_loading(uint64_t now, float scale, float alpha) {
     if (progress[0]) dl->AddText(ImVec2(text.x, text.y + title_size.y), color(.72f, .76f, .84f, 1), progress);
 }
 
+// ------------------------------------------------------------------ HDR analysis ([HDR] Analysis)
+// Lilium's HDR analysis, roughly: the picture's nits and gamut in the top left, a waveform (brightness by screen
+// column, log scale) in the bottom right, from what the GPU measured (nvn/vulkan/hdr.c vk_hdr_analyze). Drawn at UI
+// brightness and not measured itself.
+static HdrStats g_hdr_stats;
+static void draw_hdr_analysis(const HdrStats &st, float scale) {
+    ImGuiIO &io = ImGui::GetIO();
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+    const char *title = settings_text(config_language(), "HDR analysis");
+    PerformanceOverlay perf = config_performance_overlay();
+    float top = perf.enabled && perf.corner == PERF_TOP_LEFT ? 70 * scale : 10 * scale;
+    ImGui::SetNextWindowPos(ImVec2(10 * scale, top), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    if (ImGui::Begin("HDR analysis##stats", nullptr, flags)) {
+        ImGui::Text("%s (%s)", title, st.pq ? "HDR10" : "scRGB");
+        ImGui::Text("        %10s %10s", "nits", "CLL");
+        ImGui::Text("max     %10.2f %10.2f", st.max_nits, st.max_cll);
+        ImGui::Text("avg     %10.2f %10.2f", st.avg_nits, st.avg_cll);
+        ImGui::Text("min     %10.4f", st.min_nits);
+        ImGui::Text("centre  %10.2f %10.2f", st.center_nits, st.center_cll);
+        ImGui::Text("BT.709  %9.3f%%", st.bt709);
+        ImGui::Text("DCI-P3  %9.3f%%", st.p3);
+        ImGui::Text("BT.2020 %9.3f%%", st.bt2020);
+        if (st.outside > 0) ImGui::Text("outside %9.3f%%", st.outside);
+        ImGui::Text("peak %.0f  game %.0f  UI %.0f", st.peak, st.game, st.ui);
+    }
+    ImGui::End();
+    // the centre's spot
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 c(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
+    float r = 6 * scale;
+    dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), IM_COL32(255, 255, 255, 160), 1.0f);
+    dl->AddLine(ImVec2(c.x, c.y - r), ImVec2(c.x, c.y + r), IM_COL32(255, 255, 255, 160), 1.0f);
+    // the waveform
+    float gw = io.DisplaySize.x * 0.34f, gh = io.DisplaySize.y * 0.30f, label = ImGui::CalcTextSize("10000").x + 8 * scale;
+    ImVec2 p1(io.DisplaySize.x - 10 * scale, io.DisplaySize.y - 10 * scale), p0(p1.x - gw, p1.y - gh);
+    dl->AddRectFilled(ImVec2(p0.x - label, p0.y - 4 * scale), ImVec2(p1.x + 4 * scale, p1.y + 4 * scale), IM_COL32(0, 0, 0, 170));
+    auto y_of = [&](float nits) {
+        float v = (log10f(fmaxf(nits, 1e-6f)) - HDR_WF_LO) / (HDR_WF_HI - HDR_WF_LO);
+        return p1.y - fminf(fmaxf(v, 0.f), 1.f) * gh;
+    };
+    static const float marks[] = {0.01f, 0.05f, 0.25f, 1, 2.5f, 10, 25, 100, 400, 1000, 4000, 10000};
+    for (float m : marks) {
+        float y = y_of(m);
+        dl->AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 40));
+        char t[16];
+        snprintf(t, sizeof t, m < 1 ? "%.2f" : m < 10 && m != floorf(m) ? "%.1f" : "%.0f", m);
+        dl->AddText(ImVec2(p0.x - label + 2 * scale, y - ImGui::GetFontSize() * 0.5f), IM_COL32(200, 200, 200, 255), t);
+    }
+    float cw = gw / HDR_WF_W, ch = gh / HDR_WF_H, lmax = logf(1.0f + (float)st.wf_max);
+    for (int row = 0; row < HDR_WF_H; row++)
+        for (int col = 0; col < HDR_WF_W; col++) {
+            uint32_t v = st.wf[row][col];
+            if (!v) continue;
+            float a = lmax > 0 ? logf(1.0f + (float)v) / lmax : 1.0f;
+            int alpha = (int)(60 + 195 * a);
+            ImVec2 q0(p0.x + col * cw, p1.y - (row + 1) * ch);
+            dl->AddRectFilled(q0, ImVec2(q0.x + cw + 0.5f, q0.y + ch + 0.5f), IM_COL32(255, 255, 255, alpha));
+        }
+    float yp = y_of(st.peak), yg = y_of(st.game);  // (the peak: red; the game's white: yellow)
+    dl->AddLine(ImVec2(p0.x, yp), ImVec2(p1.x, yp), IM_COL32(255, 60, 60, 220), 1.5f);
+    dl->AddLine(ImVec2(p0.x, yg), ImVec2(p1.x, yg), IM_COL32(255, 210, 60, 160), 1.0f);
+}
+
 static std::mutex g_snap_lock;  // the copy the render thread draws
 static ImDrawData g_snap;
+static bool g_snap_notice;  // (under g_snap_lock) g_snap draws a notice
+static std::atomic<bool> g_notice_hold;  // notices left out of the frames built (overlay_notice_hold)
 static std::atomic<uint32_t> g_disp_w, g_disp_h;
 static bool g_plugins_init;
 static uint64_t g_last_ns;
@@ -626,6 +776,15 @@ static void snap_clear(void) {
     g_snap.CmdLists.resize(0);
     g_snap.CmdListsCount = g_snap.TotalIdxCount = g_snap.TotalVtxCount = 0;
     g_snap.Valid = false;
+    g_snap_notice = false;
+}
+
+// The screenshot key's picture is taken without a notice on it (the last one's "Screenshot saved"): device.c holds
+// the shot while the frame drawn has one, and asks for the frames built from now on to leave notices out.
+void overlay_notice_hold(bool hold) { g_notice_hold = hold; }
+bool overlay_notice_drawn(void) {
+    std::lock_guard<std::mutex> l(g_snap_lock);
+    return g_snap.Valid && g_snap_notice;
 }
 
 static std::vector<ImDrawList *> active_draw_lists(ImGuiContext &g) {
@@ -733,13 +892,19 @@ void overlay_frame(void *cpu) {
     if (!g_settings_open) { bool closed = false; settings_panel(&closed); }
     bool open = g_open, free_render = forge_plugins_have(FORGE_IMGUI_FREE_RENDER);
     uint64_t now = SDL_GetTicksNS();
-    bool notice = notice_due(now);
+    bool notice = !g_notice_hold && notice_due(now);
+    bool paused = pause_held();
     const PerformanceOverlay performance = config_performance_overlay();
     char line[256];
     bool chat = chat_composing(line, sizeof line);
     ImGuiIO &io = ImGui::GetIO();
     float loading = loading_alpha(now);
-    if (!open && !free_render && !notice && !chat && !performance.enabled && !loading) {  // (nothing to draw)
+#ifndef MHGU_NULL_BACKEND
+    bool hdr_stats = vk_hdr_stats(&g_hdr_stats);
+#else
+    bool hdr_stats = false;
+#endif
+    if (!open && !free_render && !notice && !chat && !performance.enabled && !loading && !paused && !hdr_stats) {  // (nothing to draw)
         std::lock_guard<std::mutex> l(g_snap_lock);
         if (g_snap.Valid) snap_clear();
         apply_input(io);  // (keep the queue short)
@@ -813,8 +978,10 @@ void overlay_frame(void *cpu) {
         ImGui::End();
         if (!keep) set_open(false);
     }
+    if (paused) draw_paused();
     if (free_render) forge_free_render(cpu, w, h);
     if (performance.enabled) draw_performance_overlay(performance, scale);
+    if (hdr_stats) draw_hdr_analysis(g_hdr_stats, scale);
     if (notice) draw_notice(now, scale);
     if (chat) draw_chat(line, now, scale);
     if (loading) draw_loading(now, scale, loading);
@@ -840,6 +1007,7 @@ void overlay_frame(void *cpu) {
     g_snap.FramebufferScale = dd->FramebufferScale;
     g_snap.Textures = nullptr;  // (done above)
     g_snap.Valid = true;
+    g_snap_notice = notice;
 }
 
 // ------------------------------------------------------------------ drawing (render thread)
@@ -1049,5 +1217,15 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
     if (!backend_ready(t)) return;
     std::lock_guard<std::mutex> l(g_snap_lock);
     if (g_snap.Valid && g_snap.CmdListsCount) draw_overlay_snapshot(cb);
+#endif
+}
+
+bool overlay_busy(void) {
+#ifndef MHGU_NULL_BACKEND
+    if (!g_enabled) return false;
+    std::lock_guard<std::mutex> l(g_snap_lock);
+    return g_snap.Valid && g_snap.CmdListsCount;  // callbacks can draw even without ImGui vertices
+#else
+    return false;
 #endif
 }

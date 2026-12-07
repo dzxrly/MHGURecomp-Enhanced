@@ -5,6 +5,8 @@
 
 #include "../hle.h"
 #include "../kernel.h"
+#include "../mods.h"
+#include "../net/discord.h"
 #include "chat.h"
 #include "input.h"
 #include "../net/net.h"
@@ -49,8 +51,9 @@ static void fill_state(Cpu *c) {
     emsync_tick();  // (multiplayer small monster sync: on the game's thread, once a frame is plenty)
     hpscale_tick();  // (the hub host's [Monster HP] settings to the others)
     hitsync_tick();  // (announce lag compensation to the other hunters)
-    ldn_hunter_name_update();
-    chat_tick(c);  // (a line typed after "/": sent as a shoutout is, runtime/hle/chat.c)
+    chat_tick(c);
+    villagehub_tick(c);
+    presence_tick();
     uint8_t *s = ARGP(0);
     uint32_t id = LD32(ARG(1));
     memset(s, 0, 40);

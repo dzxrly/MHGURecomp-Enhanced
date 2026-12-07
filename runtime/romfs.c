@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,10 +25,12 @@ typedef struct {
     char *name, *path;  // path: the host file
     char *orig;         // the game's own file, once a mod has replaced it
     uint64_t size, data_off;
+    int64_t mtime;      // (the scan's: with the size and path, what arc_partial_cached remembers a check by)
     uint32_t off;
     Dir *parent;
     char *rpath;        // path inside the RomFS
-    int8_t partial;     // archive compared against the file it replaces: 1 partial, 2 complete, 0 unchecked
+    int8_t partial;     // (a mod's archive) arc_partial against the file it replaces, found ahead: 1 yes, 2 no, 0 not
+                        // yet; 3 from nativeNX/partial/ (merged over the file, never in its place)
 } File;
 struct Dir {
     char *name;
@@ -36,6 +39,7 @@ struct Dir {
     File **files;
     int ndirs, nfiles, cdirs, cfiles;
     uint32_t off;
+    bool gone;  // (scan) it couldn't be listed: left out once the scan is over
 };
 
 static int by_name_dir(const void *a, const void *b) { return strcmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name); }
@@ -52,131 +56,254 @@ static void add_file(Dir *d, File *f) {
     f->parent = d;
 }
 
-static Dir *scan(const char *path, const char *name, int depth) {
-    if (depth > 32) return NULL;
-    DIR *dd = opendir(path);
-    if (!dd) return NULL;
-    Dir *dir = calloc(1, sizeof *dir);
-    dir->name = strdup(name);
-    struct dirent *e;
-    while ((e = readdir(dd))) {
-        if (e->d_name[0] == '.') continue;
-        size_t n = strlen(path) + strlen(e->d_name) + 2;
-        char *p = malloc(n);
-        snprintf(p, n, "%s/%s", path, e->d_name);
-        struct stat st;
-        if (stat(p, &st) != 0) { free(p); continue; }
-        if (S_ISDIR(st.st_mode)) {
-            Dir *c = scan(p, e->d_name, depth + 1);
-            free(p);
-            if (c) add_dir(dir, c);
-        } else if (S_ISREG(st.st_mode)) {
-            File *f = calloc(1, sizeof *f);
-            f->name = strdup(e->d_name), f->path = p, f->size = (uint64_t)st.st_size;
-            add_file(dir, f);
-        } else {
-            free(p);
+// The mods' progress for the loading indicator (romfs_mods_progress): their files found while the folders are read,
+// then those applied of all of them. A big mod's first start can take a while (each archive it replaces is compared
+// with the game's, files nothing has read since they were unpacked), with the window showing nothing else.
+enum { MODS_IDLE, MODS_READING, MODS_APPLYING };
+static atomic_int g_mods_phase, g_mods_done, g_mods_total;
+static int g_arcs_compared, g_arcs_merged;  // (this mod's, for the log)
+
+bool romfs_mods_progress(int *done, int *total) {
+    int phase = atomic_load(&g_mods_phase);
+    if (phase == MODS_IDLE) return false;
+    if (done) *done = atomic_load(&g_mods_done);
+    if (total) *total = phase == MODS_APPLYING ? atomic_load(&g_mods_total) : 0;
+    return true;
+}
+
+// ---- the folder tree, read by several threads at once. One folder walked at a time used to list it and stat each
+// file by its whole path: on Android's shared storage each of those is a round trip to the system's FUSE daemon,
+// which answers several at once, and on a Windows start whose files nothing had touched yet each stat opened its
+// file (7.4 s for the game's 35,531 here). A job is one folder: its worker lists it (plat_list_dir: the sizes and
+// times from the listing on Windows, fstatat on the folder elsewhere) and adds its files and folders (each a new job)
+// to that folder's own lists, so no two threads touch one Dir. A folder that can't be listed is left out at the end,
+// as one walk at a time left it out, and so is one deeper than 32. sort_tree orders the entries by name afterwards.
+//   MHGU_SCAN_THREADS=<n>  (tests) how many threads list the folders, 1 to 32 (default 8; 1: one folder at a time)
+#define SCAN_THREADS 8
+static int scan_threads(void) {
+    static int n;
+    if (!n) {
+        const char *e = getenv("MHGU_SCAN_THREADS");
+        n = !e ? SCAN_THREADS : atoi(e) <= 1 ? 1 : atoi(e) > 32 ? 32 : atoi(e);
+    }
+    return n;
+}
+typedef struct ScanJob { Dir *dir; char *path; int depth; struct ScanJob *next; } ScanJob;
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    ScanJob *head;
+    int busy;  // (folders being listed: they may still add jobs)
+} ScanQueue;
+typedef struct { ScanQueue *q; ScanJob *j; } ScanAt;
+
+static void scan_push(ScanQueue *q, Dir *dir, char *path, int depth) {
+    ScanJob *j = malloc(sizeof *j);
+    j->dir = dir, j->path = path, j->depth = depth;
+    pthread_mutex_lock(&q->lock);
+    j->next = q->head, q->head = j;
+    pthread_cond_signal(&q->cond);
+    pthread_mutex_unlock(&q->lock);
+}
+
+static char *join(const char *dir, const char *name) {
+    size_t n = strlen(dir) + strlen(name) + 2;
+    char *p = malloc(n);
+    snprintf(p, n, "%s/%s", dir, name);
+    return p;
+}
+
+static void scan_entry(const char *name, int kind, uint64_t size, int64_t mtime, void *arg) {
+    ScanAt *at = arg;
+    if (name[0] == '.') return;
+    if (kind == PLAT_ENT_DIR) {
+        if (at->j->depth + 1 > 32) return;
+        Dir *c = calloc(1, sizeof *c);
+        c->name = strdup(name);
+        add_dir(at->j->dir, c);
+        scan_push(at->q, c, join(at->j->path, name), at->j->depth + 1);
+    } else if (kind == PLAT_ENT_FILE) {
+        File *f = calloc(1, sizeof *f);
+        f->name = strdup(name), f->path = join(at->j->path, name), f->size = size, f->mtime = mtime;
+        add_file(at->j->dir, f);
+        if (atomic_load(&g_mods_phase) == MODS_READING) atomic_fetch_add(&g_mods_done, 1);
+    }
+}
+
+static void *scan_worker(void *arg) {
+    ScanQueue *q = arg;
+    for (;;) {
+        pthread_mutex_lock(&q->lock);
+        while (!q->head && q->busy) pthread_cond_wait(&q->cond, &q->lock);
+        ScanJob *j = q->head;
+        if (!j) {  // (nothing queued and nobody listing: the tree is whole)
+            pthread_cond_broadcast(&q->cond);
+            pthread_mutex_unlock(&q->lock);
+            return NULL;
         }
+        q->head = j->next;
+        q->busy++;
+        pthread_mutex_unlock(&q->lock);
+        ScanAt at = {q, j};
+        if (!plat_list_dir(j->path, scan_entry, &at)) j->dir->gone = true;
+        free(j->path), free(j);
+        pthread_mutex_lock(&q->lock);
+        if (!--q->busy && !q->head) pthread_cond_broadcast(&q->cond);
+        pthread_mutex_unlock(&q->lock);
     }
-    closedir(dd);
-    return dir;
 }
 
-static void free_overlay(Dir *d) {
-    for (int i = 0; i < d->ndirs; i++) free_overlay(d->dirs[i]);
-    for (int i = 0; i < d->nfiles; i++) {
-        File *f = d->files[i];
-        free(f->name);
-        free(f->path);
-        free(f);
-    }
-    free(d->dirs);
-    free(d->files);
-    free(d->name);
-    free(d);
+static void free_tree(Dir *d) {
+    if (!d) return;
+    for (int i = 0; i < d->nfiles; i++) free(d->files[i]->name), free(d->files[i]->path), free(d->files[i]);
+    for (int i = 0; i < d->ndirs; i++) free_tree(d->dirs[i]);
+    free(d->name), free(d->dirs), free(d->files), free(d);
 }
 
-bool romfs_native_partials(void) {
-    const char *mode = getenv("MHGU_FORGE_PARTIAL");
-    return !(mode && *mode == '1');
+static void prune_gone(Dir *d) {  // (the folders that couldn't be listed: out, as if never found)
+    int k = 0;
+    for (int i = 0; i < d->ndirs; i++) {
+        if (d->dirs[i]->gone) free_tree(d->dirs[i]);
+        else prune_gone(d->dirs[i]), d->dirs[k++] = d->dirs[i];
+    }
+    d->ndirs = k;
+}
+
+static Dir *scan(const char *path) {
+    Dir *root = calloc(1, sizeof *root);
+    root->name = strdup("");
+    ScanQueue q = {.head = NULL, .busy = 0};
+    pthread_mutex_init(&q.lock, NULL);
+    pthread_cond_init(&q.cond, NULL);
+    scan_push(&q, root, strdup(path), 0);
+    pthread_t th[31];
+    int nt = 0;
+    for (; nt < scan_threads() - 1 && pthread_create(&th[nt], NULL, scan_worker, &q) == 0; nt++) {}
+    scan_worker(&q);  // (this thread too, and alone when no thread could start)
+    for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    pthread_cond_destroy(&q.cond);
+    pthread_mutex_destroy(&q.lock);
+    if (root->gone) {
+        free_tree(root);
+        return NULL;
+    }
+    prune_gone(root);
+    return root;
+}
+
+// ---- main.c's count of the game's files (romfs_prescan): that scan's tree is the one romfs_open takes, so the game's
+// folder is listed once at a start, not twice (the count listed every folder, then romfs_open listed them all again
+// and stat'ed each file: on Android, where each listing is a FUSE round trip.
+static struct { char *dir; Dir *root; double ms; } g_pre;
+
+static int count_tree(const Dir *d) {
+    int n = d->nfiles;
+    for (int i = 0; i < d->ndirs; i++) n += count_tree(d->dirs[i]);
+    return n;
+}
+
+int romfs_prescan(const char *romfs_dir) {
+    free_tree(g_pre.root), free(g_pre.dir);
+    g_pre.root = NULL, g_pre.dir = NULL;
+    uint64_t t = plat_now_ns();
+    Dir *root = scan(romfs_dir);
+    if (!root) return 0;
+    g_pre.ms = (plat_now_ns() - t) / 1e6;
+    g_pre.root = root, g_pre.dir = strdup(romfs_dir);
+    return count_tree(root);
 }
 
 static bool is_arc(const char *name) {
-    size_t len = strlen(name);
-    return len > 4 && !strcasecmp(name + len - 4, ".arc");
+    size_t nl = strlen(name);
+    return nl > 4 && !strcasecmp(name + nl - 4, ".arc");
 }
 
-// Check archive entry tables concurrently before merging one overlay. This avoids opening thousands of mod files
-// one by one on Windows. The merge itself still runs serially in load order, including archives shared by mods.
-typedef struct { const char *original; File *file; } ArcCheck;
-typedef struct { ArcCheck *items; int count, capacity; atomic_int next; } ArcChecks;
+// Each archive a mod replaces is checked against the game's first (arc_partial: both entry tables). On a first start
+// that's ~4 ms a file, nearly all of it the virus scanner looking at a file nothing opened before (Windows Defender,
+// which remembers it after), against 0.05 ms once it has: 70 s for the HD mod's 7665 archives, one at a time. The
+// checks don't depend on each other, so they're all made ahead on a few threads (the scanner takes them in parallel:
+// ~10x with 16, worse again with 64), and merge() reads the answers. (Merging two mods' archives stays in order.)
+// The answers are also remembered between starts (arc_partial_cached, arcmerge.c): on Android every open and read of
+// shared storage is a round trip to another process (FUSE), and an HD mod's 7644 checks took 13.4 s at every start on
+// an AYN Thor. A start with the same mods now opens none of those archives.
+typedef struct { File *orig, *f; } Check;
+typedef struct { Check *c; int n, cap; atomic_int next; } Checks;
 
-static void collect_arc_checks(const Dir *dst, const Dir *src, ArcChecks *checks) {
+static void find_checks(Dir *dst, Dir *src, Checks *cs) {  // (merge()'s matching: the archives it will ask about)
     for (int i = 0; i < src->nfiles; i++) {
-        File *file = src->files[i];
-        if (!is_arc(file->name)) continue;
+        File *f = src->files[i];
+        if (!is_arc(f->name)) continue;
         for (int k = 0; k < dst->nfiles; k++) {
-            const File *original = dst->files[k];
-            if (strcasecmp(original->name, file->name)) continue;
-            if (!original->orig) {
-                if (checks->count == checks->capacity) {
-                    checks->capacity = checks->capacity ? checks->capacity * 2 : 256;
-                    checks->items = realloc(checks->items, sizeof *checks->items * checks->capacity);
-                    if (!checks->items) FATAL("cannot allocate mod archive checks\n");
-                }
-                checks->items[checks->count++] = (ArcCheck){original->path, file};
+            File *d = dst->files[k];
+            if (strcasecmp(d->name, f->name)) continue;
+            if (!d->orig) {
+                if (cs->n == cs->cap) cs->c = realloc(cs->c, sizeof *cs->c * (cs->cap = cs->cap ? cs->cap * 2 : 256));
+                cs->c[cs->n++] = (Check){d, f};
             }
             break;
         }
     }
-    for (int i = 0; i < src->ndirs; i++) {
-        for (int k = 0; k < dst->ndirs; k++) {
-            if (strcasecmp(dst->dirs[k]->name, src->dirs[i]->name)) continue;
-            collect_arc_checks(dst->dirs[k], src->dirs[i], checks);
-            break;
-        }
-    }
+    for (int i = 0; i < src->ndirs; i++)
+        for (int k = 0; k < dst->ndirs; k++)  // (a folder the game hasn't: nothing in it to compare)
+            if (!strcasecmp(dst->dirs[k]->name, src->dirs[i]->name)) { find_checks(dst->dirs[k], src->dirs[i], cs); break; }
 }
 
-static void *check_arcs(void *arg) {
-    ArcChecks *checks = arg;
-    for (int i; (i = atomic_fetch_add_explicit(&checks->next, 1, memory_order_relaxed)) < checks->count;) {
-        ArcCheck *check = &checks->items[i];
-        check->file->partial = arc_partial(check->original, check->file->path) ? 1 : 2;
+static void *check_thread(void *arg) {
+    Checks *cs = arg;
+    for (int i; (i = atomic_fetch_add(&cs->next, 1)) < cs->n;) {
+        const File *o = cs->c[i].orig, *m = cs->c[i].f;
+        ArcFile ao = {o->path, o->size, o->mtime}, am = {m->path, m->size, m->mtime};
+        cs->c[i].f->partial = arc_partial_cached(&ao, &am) ? 1 : 2;
+        atomic_fetch_add(&g_mods_done, 1);  // (its file's count: merge() doesn't add it again)
     }
     return NULL;
 }
 
-static void check_overlay_arcs(const Dir *dst, const Dir *src) {
-    ArcChecks checks = {0};
-    collect_arc_checks(dst, src, &checks);
-    pthread_t workers[15];  // the calling thread takes checks too
-    int count = 0;
-    if (checks.count >= 32)
-        for (; count < 15 && !pthread_create(&workers[count], NULL, check_arcs, &checks); count++) {}
-    check_arcs(&checks);
-    for (int i = 0; i < count; i++) pthread_join(workers[i], NULL);
-    free(checks.items);
+static void check_ahead(Dir *dst, Dir *src) {
+    Checks cs = {0};
+    find_checks(dst, src, &cs);
+    pthread_t th[16];
+    int nt = 0;
+    if (cs.n >= 32)  // (a few: not worth the threads)
+        for (; nt < 16 && pthread_create(&th[nt], NULL, check_thread, &cs) == 0; nt++) {}
+    check_thread(&cs);  // (this thread too, and alone when no thread could start)
+    for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    free(cs.c);
 }
 
 // overlay `src` onto `dst`: its files replace or join dst's, its folders merge. Names match in any case (a mod's
 // nativenx/ is the game's nativeNX/: Windows doesn't tell them apart either); the game's own spelling stays.
-static int merge(Dir *dst, const Dir *src, bool partial_only) {
+static int merge(Dir *dst, Dir *src) {
     int changed = 0;
     for (int i = 0; i < src->nfiles; i++) {
-        const File *f = src->files[i];
-        bool archive = is_arc(f->name);
-        if (partial_only && !archive) continue;
+        File *f = src->files[i];
+        if (!f->partial) atomic_fetch_add(&g_mods_done, 1);
         int k = 0;
         while (k < dst->nfiles && strcasecmp(dst->files[k]->name, f->name)) k++;
         if (k < dst->nfiles) {
             File *d = dst->files[k];
             char merged[1200];
             // (two mods' archives: both's changes. One with only some of the game's entries: those over the rest)
-            if (archive && (partial_only || d->orig || (f->partial ? f->partial == 1 : arc_partial(d->path, f->path))) &&
+            bool arc = is_arc(f->name);
+            if (arc && !d->orig) g_arcs_compared++;
+            // (merged on an earlier start: its cache file, found with one stat - not arc_merge's five)
+            uint64_t msize;
+            ArcFile ao = {d->path, d->size, d->mtime}, am = {f->path, f->size, f->mtime};
+            bool part = f->partial == 1 || f->partial == 3;
+            if (arc && !d->orig && part && arc_merge_cached(&ao, &am, merged, sizeof merged, &msize)) {
+                g_arcs_merged++;
+                d->orig = strdup(d->path);
+                free(d->path);
+                d->path = strdup(merged);
+                d->size = msize;
+                changed++;
+                continue;
+            }
+            if (arc && (d->orig || (f->partial ? part : arc_partial(d->path, f->path))) &&
                 arc_merge(d->orig ? d->orig : d->path, d->path, f->path, merged, sizeof merged)) {
                 struct stat st;
                 if (!stat(merged, &st)) {
+                    g_arcs_merged++;
                     if (!d->orig) d->orig = strdup(d->path);
                     free(d->path);
                     d->path = strdup(merged);
@@ -185,7 +312,7 @@ static int merge(Dir *dst, const Dir *src, bool partial_only) {
                     continue;
                 }
             }
-            if (partial_only) {
+            if (f->partial == 3) {  // (a damaged archive, or one of another version: the game's left as it was)
                 LOG("[mods] %s could not be merged over %s: left out\n", f->path, d->path);
                 continue;
             }
@@ -194,9 +321,8 @@ static int merge(Dir *dst, const Dir *src, bool partial_only) {
             d->path = strdup(f->path);
             d->size = f->size;
         } else {
-            if (partial_only) continue;
             File *n = calloc(1, sizeof *n);
-            n->name = strdup(f->name), n->path = strdup(f->path), n->size = f->size;
+            n->name = strdup(f->name), n->path = strdup(f->path), n->size = f->size, n->mtime = f->mtime;
             add_file(dst, n);
         }
         changed++;
@@ -206,14 +332,25 @@ static int merge(Dir *dst, const Dir *src, bool partial_only) {
         int k = 0;
         while (k < dst->ndirs && strcasecmp(dst->dirs[k]->name, s->name)) k++;
         if (k == dst->ndirs) {
-            if (partial_only) continue;
             Dir *n = calloc(1, sizeof *n);
             n->name = strdup(s->name);
             add_dir(dst, n);
         }
-        changed += merge(dst->dirs[k], s, partial_only);
+        changed += merge(dst->dirs[k], s);
     }
     return changed;
+}
+
+// ---- nativeNX/partial/<folder>/<path under nativeNX>: archives a mod ships beside the game's, never in their place,
+// merged over nativeNX/<path> after the mod's other files. The layout the emulators' "Partial Archives" Forge plugin
+// reads (C:\MHGURecompile\partial-forge): an emulator's LayeredFS puts a mod's file in the game's place, where the
+// game's own copy can't be read any more, so a partial archive at the game's path only works here. One package then
+// works on both. The folders apply in alphabetical order (case ignored), as the plugin applies them; files that aren't
+// archives, and archives the game hasn't, are left out (the plugin can't use them either).
+//   MHGU_FORGE_PARTIAL=1  (tests) nativeNX/partial/ is left as plain files, and forge.c starts the plugin
+bool romfs_native_partials(void) {
+    const char *e = getenv("MHGU_FORGE_PARTIAL");
+    return !(e && *e == '1');
 }
 
 static Dir *find_dir(const Dir *d, const char *name) {
@@ -224,6 +361,64 @@ static Dir *find_dir(const Dir *d, const char *name) {
 
 static int by_name_dir_nocase(const void *a, const void *b) {
     return strcasecmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name);
+}
+
+// The archives of src with a file of the same name in dst kept (partial = 3), the rest dropped (counted); folders
+// left empty go too. 1: something kept
+static bool keep_partial(Dir *dst, Dir *src, int *dropped) {
+    int k = 0;
+    for (int i = 0; i < src->nfiles; i++) {
+        File *f = src->files[i];
+        bool base = false;
+        for (int j = 0; dst && is_arc(f->name) && j < dst->nfiles && !base; j++) base = !strcasecmp(dst->files[j]->name, f->name);
+        atomic_fetch_add(&g_mods_done, 1);
+        if (base) {
+            f->partial = 3;
+            src->files[k++] = f;
+        } else {
+            if (*dropped < 3) LOG("[mods] %s: left out (only archives the game has merge from nativeNX/partial/)\n", f->path);
+            (*dropped)++;
+            free(f->name), free(f->path), free(f);
+        }
+    }
+    src->nfiles = k;
+    int kd = 0;
+    for (int i = 0; i < src->ndirs; i++) {
+        if (keep_partial(find_dir(dst, src->dirs[i]->name), src->dirs[i], dropped)) src->dirs[kd++] = src->dirs[i];
+        else free_tree(src->dirs[i]);
+    }
+    src->ndirs = kd;
+    return src->nfiles || src->ndirs;
+}
+
+// The mod's nativeNX/partial/ taken out of its tree (to apply after the rest of it), or NULL
+static Dir *take_partial(Dir *mod) {
+    Dir *nx = find_dir(mod, "nativeNX"), *p = find_dir(nx, "partial");
+    if (!p) return NULL;
+    int k = 0;
+    for (int i = 0; i < nx->ndirs; i++)
+        if (nx->dirs[i] != p) nx->dirs[k++] = nx->dirs[i];
+    nx->ndirs = k;
+    return p;
+}
+
+static void apply_partial(Dir *root, Dir *p, const char *mod) {
+    Dir *nx = find_dir(root, "nativeNX");
+    for (int i = 0; i < p->nfiles; i++) {
+        atomic_fetch_add(&g_mods_done, 1);
+        LOG("[mods] %s: left out (nativeNX/partial/ holds folders, one per mod: nativeNX/partial/<mod>/<path under "
+            "nativeNX>)\n", p->files[i]->path);
+    }
+    if (p->ndirs) qsort(p->dirs, p->ndirs, sizeof *p->dirs, by_name_dir_nocase);
+    for (int i = 0; i < p->ndirs; i++) {
+        int dropped = 0;
+        uint64_t t = plat_now_ns();
+        int n = keep_partial(nx, p->dirs[i], &dropped) ? merge(nx, p->dirs[i]) : 0;
+        LOG("[romfs] mod %s: nativeNX/partial/%s: %d archive(s) merged over the game's in %.1f s%s\n", mod,
+            p->dirs[i]->name, n, (plat_now_ns() - t) / 1e9, dropped ? "; some files left out" : "");
+        if (dropped > 3) LOG("[mods] (%d files left out of nativeNX/partial/%s in all)\n", dropped, p->dirs[i]->name);
+    }
+    free_tree(p);
 }
 
 static void sort_tree(Dir *d) {
@@ -283,8 +478,20 @@ static char *rel_path(File *f) {
 }
 
 bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays) {
-    Dir *root = scan(base_dir, "", 0);
-    if (!root) { LOG("[romfs] cannot read %s\n", base_dir); return false; }
+    Dir *root;
+    if (g_pre.root && !strcmp(g_pre.dir, base_dir)) {  // (main.c's count listed it already: that tree)
+        root = g_pre.root, g_pre.root = NULL;
+        LOG("[romfs] the game's files read in %.2f s (%d threads, at the start's check)\n", g_pre.ms / 1e3, scan_threads());
+    } else {
+        uint64_t ts = plat_now_ns();
+        root = scan(base_dir);
+        if (!root) { LOG("[romfs] cannot read %s\n", base_dir); return false; }
+        LOG("[romfs] the game's files read in %.2f s (%d threads)\n", (plat_now_ns() - ts) / 1e9, scan_threads());
+    }
+    free(g_pre.dir), g_pre.dir = NULL;
+    // The game looks its files up by their exact names, and some dump tools (yuzu's) spell the top folder NativeNX:
+    // the image calls it nativeNX whatever its spelling on disk (issue #147; main.c's game_files_problem catches
+    // wrong capitals further in)
     Dir *native = NULL;
     for (int i = 0; i < root->ndirs; i++) {
         Dir *d = root->dirs[i];
@@ -296,35 +503,43 @@ bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays
         free(native->name);
         native->name = strdup("nativeNX");
     }
+    sort_tree(root);
+    // The mods' folders all read first (the indicator's total), then layered in order
+    uint64_t t0 = plat_now_ns();
+    if (noverlays > 64) noverlays = 64;
+    Dir *ov[64];
+    int found[64];
+    uint64_t read_ns[64];
+    if (noverlays) atomic_store(&g_mods_done, 0), atomic_store(&g_mods_phase, MODS_READING);
     for (int i = 0; i < noverlays; i++) {
-        Dir *o = scan(overlays[i], "", 0);
-        if (!o) continue;
-        Dir *mod_native = find_dir(o, "nativeNX");
-        Dir *partial = romfs_native_partials() ? find_dir(mod_native, "partial") : NULL;
-        if (partial) {
-            for (int j = 0; j < mod_native->ndirs; j++) {
-                if (mod_native->dirs[j] != partial) continue;
-                memmove(mod_native->dirs + j, mod_native->dirs + j + 1,
-                        (size_t)(--mod_native->ndirs - j) * sizeof *mod_native->dirs);
-                break;
-            }
-        }
-        check_overlay_arcs(root, o);
-        int n = merge(root, o, false);
-        LOG("[romfs] mod %s: %d files\n", overlays[i], n);
-        if (partial) {
-            // After this mod's regular overlay, apply nativeNX/partial/<group>/ in case-insensitive name order.
-            Dir *target = find_dir(root, "nativeNX");
-            if (partial->ndirs) qsort(partial->dirs, partial->ndirs, sizeof *partial->dirs, by_name_dir_nocase);
-            for (int j = 0; j < partial->ndirs; j++) {
-                Dir *group = partial->dirs[j];
-                int merged = merge(target, group, true);
-                LOG("[romfs] mod %s: nativeNX/partial/%s: %d archive(s) merged\n", overlays[i], group->name, merged);
-            }
-            free_overlay(partial);
-        }
-        free_overlay(o);
+        LOG("[romfs] mod %s: reading its files\n", overlays[i]);
+        int before = atomic_load(&g_mods_done);
+        uint64_t t = plat_now_ns();
+        ov[i] = scan(overlays[i]);
+        found[i] = atomic_load(&g_mods_done) - before, read_ns[i] = plat_now_ns() - t;
     }
+    if (noverlays) {
+        atomic_store(&g_mods_total, atomic_load(&g_mods_done));
+        atomic_store(&g_mods_done, 0);
+        atomic_store(&g_mods_phase, MODS_APPLYING);
+    }
+    if (noverlays) arc_check_load();  // (the checks earlier starts made: arc_partial_cached)
+    for (int i = 0; i < noverlays; i++) {
+        if (!ov[i]) continue;
+        sort_tree(ov[i]);
+        LOG("[romfs] mod %s: %d files found in %.1f s, applying them\n", overlays[i], found[i], read_ns[i] / 1e9);
+        g_arcs_compared = g_arcs_merged = 0;
+        uint64_t t = plat_now_ns();
+        Dir *part = romfs_native_partials() ? take_partial(ov[i]) : NULL;  // (applied after the mod's other files)
+        check_ahead(root, ov[i]);  // (after the mods before it: those it layers over)
+        int n = merge(root, ov[i]);
+        LOG("[romfs] mod %s: %d files in %.1f s (%d archive(s) checked against the game's, %d merged)\n", overlays[i],
+            n, (plat_now_ns() - t) / 1e9, g_arcs_compared, g_arcs_merged);
+        if (part) apply_partial(root, part, overlays[i]);
+    }
+    if (noverlays) arc_check_save();
+    atomic_store(&g_mods_phase, MODS_IDLE);
+    uint64_t mods_ns = plat_now_ns() - t0;
     sort_tree(root);
     Lists l = {0};
     l.dirs = malloc(sizeof *l.dirs * (l.cd = 64));
@@ -390,7 +605,9 @@ bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays
     g_files = l.files;  // (flatten order is data order)
     g_nfiles = l.nf;
     free(l.dirs);
-    LOG("[romfs] %d files, %d folders, image %.1f GB\n", l.nf, l.nd, g_size / 1e9);
+    LOG("[romfs] %d files, %d folders, image %.1f GB", l.nf, l.nd, g_size / 1e9);
+    if (noverlays) LOG(" (the mods took %.1f s)", mods_ns / 1e9);
+    LOG("\n");
     return true;
 }
 
@@ -420,7 +637,7 @@ static int64_t read_file(File *f, uint8_t *dst, uint64_t off, uint64_t n) {
     int fd = fdc[slot].fd;
     pthread_mutex_unlock(&fdc_lock);  // (pread doesn't move the file position: safe while others use it)
     if (fd < 0) return -1;
-    return pread(fd, dst, n, (off_t)off);
+    return pread(fd, dst, n, (off_t)off);  // (dst: guest memory)
 }
 
 static int file_at(uint64_t rel) {  // index of the file whose padded data range holds rel, or -1

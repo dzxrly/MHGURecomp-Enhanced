@@ -34,3 +34,5 @@ server/mhgurecomp-hubserver.exe
 # Local task/build scratch.
 /.agents/
 /third_party/ngx/lib/
+/third_party/zstd/*.tar.gz
+/third_party/zstd/*.tar.gz.part

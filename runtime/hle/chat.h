@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 struct Cpu;
+void chat_init(void);                          // at start: a message's later rows don't repeat the sender's name
 void chat_open(void);                          // window side: "/" pressed (no text entry or menu open)
 void chat_close(void);                         // the game opened its own text entry
 bool chat_composing(char *text, size_t size);  // the overlay: the line being typed
@@ -20,6 +21,7 @@ bool chat_in_box(float x, float y);
 void chat_move(float dx, float dy);
 void chat_save_position(void);
 void chat_tick(struct Cpu *c);                 // game thread, each frame (its input polling): send what was typed
+void chat_refresh_key_name(bool layout_changed);  // host input thread: settings or keyboard layout changed
 
 #ifdef __cplusplus
 }

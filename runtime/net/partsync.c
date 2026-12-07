@@ -67,7 +67,7 @@ static struct { Msg m; uint64_t at; bool used; } g_in[PENDING];
 static volatile int g_nin;
 
 static bool sane(uint32_t a) { return a >= 0x08000000u && a < 0xF0000000u && !(a & 3); }
-static bool active(void) { return !g_off && ldn_net_up(); }
+static bool active(void) { return !g_off && ldn_net_up() && !ldn_crossplay(); }
 
 static int local_slot(void) {
     uint32_t mem = LD32(G_MEMBER);

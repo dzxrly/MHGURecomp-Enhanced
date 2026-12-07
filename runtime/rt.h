@@ -5,10 +5,12 @@
 #include <stdio.h>
 
 #include "cpu.h"
+#include "exitcode.h"
+#include "log.h"
 #include "platform.h"
 
-#define LOG(...) fprintf(stderr, __VA_ARGS__)
-#define FATAL(...) (fprintf(stderr, "FATAL: " __VA_ARGS__), rt_fatal_trace())
+#define LOG(...) rt_log(__VA_ARGS__)  // (log.c: each line stamped with the local time)
+#define FATAL(...) (rt_log("FATAL: " __VA_ARGS__), rt_fatal_trace())
 
 // ---- guest address space (32-bit; host address = GUEST_BASE + guest address)
 // Layout of the process as this runtime's kernel presents it (GetInfo / QueryMemory agree with it). The modules
@@ -137,6 +139,22 @@ union SDL_Event;
 void host_input_event(const union SDL_Event *e);
 void host_input_update(void);            // recompute the controller state the game reads (each loop pass)
 bool host_input_press(const char *button, unsigned frames);  // scripted press from the next frame (UI thread)
+// The mouse for mods (runtime/forge.c: forge_input_getMouse, getMouseMove, setMouseFree). Any thread.
+typedef struct {
+    float x, y;        // the pointer in the window (pixels), where it last moved
+    bool inside;       // it is over the window
+    uint32_t buttons;  // held, or pressed since the last take (1 left, 2 middle, 4 right, 8 / 16 the side buttons)
+    float dx, dy;      // moved since the last take (counts while captured, else window pixels; y down)
+} HostMouse;
+void host_input_mouse_take(HostMouse *out);  // (the presses and the movement start again: forge.c, once a frame)
+void host_input_set_mouse_free(bool free);   // a mod's own pointer: the mouse not captured, its clicks the mod's only
+bool host_input_mouse_free(void);
+enum { HOST_SHOT_NONE, HOST_SHOT_READY, HOST_SHOT_WAIT };
+bool host_input_screenshot_pending(void);
+int host_input_screenshot(char *path, size_t size, bool notice_drawn, bool *notify);
+// For a mod's keybind menu: the first key, mouse button or wheel notch pressed since the last take, whoever took it, as
+// [Keybinds] codes it (config.h: an SDL scancode, KEY_MOUSE + button, KEY_WHEEL_*; 0 none). Not the port's own keys but Esc.
+int host_input_key_take(void);
 void quickhunt_poll(void);               // (debug) MHGU_QUICKHUNT's presses (runtime/hle/quickhunt.c; UI thread)
 
 // ---- helpers
@@ -144,9 +162,12 @@ void guest_call(Cpu *c, uint32_t addr);   // call a guest function (saves / rest
 uint32_t guest_sym(const char *name);     // cached loader_find_symbol, fatal if missing
 uint32_t hle_alloc(uint32_t size);        // zeroed guest memory owned by the host (never freed): guest address
 extern const char *g_game_dir;            // folder holding exefs/ and romfs/
+extern const char *g_backup_dir;          // host folder for save backups, NULL: <g_save_dir>/backups (services/fs.c)
 extern const char *g_save_dir;            // host folder for save data (services/fs.c; MHGU_SAVE_DIR overrides)
 void rt_unwind_point(void);
 extern volatile int g_rt_unwind;
+
+double rt_uptime(void);  // seconds since the main game thread was created
 
 // guest strings / pointers
 static inline const char *gstr(uint32_t a) { return (const char *)G2H(a); }

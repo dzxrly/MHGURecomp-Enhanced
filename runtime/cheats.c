@@ -269,6 +269,44 @@ static void code_changed(uint32_t a) {
                         a - m->base);
 }
 
+// Two cheats writing different values to the same word of the game's code: both rewrite it every frame, the one run
+// later wins, and the other's code there is not what it wrote (two code caves in the same free space after the code:
+// a Charge Blade cheat's cave ran into a meal-skip cheat's and returned with its frame on the stack). Logged once per
+// pair of cheats, with the first word they share.
+typedef struct { const Cheat *first, *second; } OverlapPair;
+static OverlapPair *overlap_pairs;
+static size_t overlap_count, overlap_capacity;
+
+static void overlap_check(uint32_t a, uint32_t t) {
+    for (uint32_t w = a & ~3u; w < a + t; w += 4) {
+        for (int i = 0; i < ncheats; i++) {
+            const Cheat *ch = &cheats[i];
+            if (ch == cur || !ch->ran) continue;
+            bool has = false;
+            for (int k = 0; k < ch->nwords && !has; k++) has = ch->words[k] == w;
+            if (!has) continue;
+            bool dup = false;
+            for (size_t k = 0; k < overlap_count && !dup; k++) {
+                OverlapPair pair = overlap_pairs[k];
+                dup = (pair.first == ch && pair.second == cur) || (pair.first == cur && pair.second == ch);
+            }
+            if (dup) continue;
+            if (overlap_count == overlap_capacity) {
+                size_t capacity = overlap_capacity ? overlap_capacity * 2 : 16;
+                OverlapPair *pairs = realloc(overlap_pairs, capacity * sizeof *pairs);
+                if (!pairs) return;
+                overlap_pairs = pairs;
+                overlap_capacity = capacity;
+            }
+            overlap_pairs[overlap_count++] = (OverlapPair){ch, cur};
+            const Module *m = &g_modules[w >= SDK_BASE];
+            LOG("[cheats] \"%s\" (%s) and \"%s\" (%s) both change the game's code at %s+%#x: whichever runs later "
+                "wins (\"%s\" here), so the other's code there is not what it wrote - one of them may misbehave\n",
+                ch->name, ch->file, cur->name, cur->file, m->name, w - m->base, cur->name);
+        }
+    }
+}
+
 static void wr(uint64_t a, uint32_t t, uint64_t v) {
     if (!kernel_mapped(a, t)) return;
     uint8_t *p = G2H((uint32_t)a);
@@ -293,6 +331,7 @@ static void wr(uint64_t a, uint32_t t, uint64_t v) {
             memcpy(&orig[norig++].word, G2H(w), 4);
         }
     if (code && !memcmp(p, &v, t)) return;
+    if (code && cur) overlap_check((uint32_t)a, t);
     memcpy(p, &v, t);
     if (code)
         for (uint32_t w = (uint32_t)a & ~3u; w < a + t; w += 4) code_changed(w);
@@ -691,6 +730,7 @@ void cheats_rescan(void) {
     }
     free(taken);
     free(old);
+    overlap_count = 0;
     load_off();
     pthread_mutex_unlock(&cheats_mu);
 }

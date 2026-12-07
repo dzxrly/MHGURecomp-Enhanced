@@ -29,6 +29,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../exitcode.h"
+#include "../log.h"
 #include "../platform.h"
 bool plat_choose_input(int *mode, bool *ask_again) { (void)mode; (void)ask_again; return true; }
 
@@ -90,7 +92,7 @@ void plat_commit(uint64_t addr, uint64_t size) {
     uint64_t a = addr & ~(COMMIT_CHUNK - 1), e = (addr + size + COMMIT_CHUNK - 1) & ~(COMMIT_CHUNK - 1);
     for (uint64_t c = a; c < e && c < g_hi; c += COMMIT_CHUNK) lazy_commit(c);
     if (e > g_hi)
-        fprintf(stderr, "[plat] commit %llx+%llx past the guest window\n", (unsigned long long)addr,
+        rt_log("[plat] commit %llx+%llx past the guest window\n", (unsigned long long)addr,
                 (unsigned long long)size);
 }
 
@@ -229,6 +231,16 @@ bool plat_use_folder(const char *utf8, char *buf, size_t size) {
     return stat(buf, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+const char *plat_utf8_path(const char *path, char *buf, size_t size) {
+    snprintf(buf, size, "%s", path);
+    return buf;
+}
+
+bool plat_plain_entry(const char *path, bool dir) {
+    struct stat st;
+    return lstat(path, &st) == 0 && (dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+}
+
 static int count_files(const char *dir, int depth) {
     DIR *dd = depth > 32 ? NULL : opendir(dir);
     if (!dd) return 0;
@@ -250,6 +262,29 @@ static int count_files(const char *dir, int depth) {
     return n;
 }
 int plat_count_files(const char *dir) { return count_files(dir, 0); }
+
+bool plat_list_dir(const char *dir, PlatListFn fn, void *arg) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dd = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!dd) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    struct dirent *e;
+    while ((e = readdir(dd))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (e->d_type == DT_DIR) {  // (a folder: nothing else wanted of it)
+            fn(e->d_name, PLAT_ENT_DIR, 0, 0, arg);
+            continue;
+        }
+        struct stat st;  // (a file, a link, a file system without types: stat says, following a link)
+        if (fstatat(dirfd(dd), e->d_name, &st, 0) != 0) continue;
+        fn(e->d_name, S_ISDIR(st.st_mode) ? PLAT_ENT_DIR : S_ISREG(st.st_mode) ? PLAT_ENT_FILE : PLAT_ENT_OTHER,
+           (uint64_t)st.st_size, (int64_t)st.st_mtime, arg);
+    }
+    closedir(dd);
+    return true;
+}
 
 void plat_error_box(const char *msg) {
     fprintf(stderr, "\n*** %s\n", msg);
@@ -310,8 +345,8 @@ void plat_print_backtrace(void) {
         uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
         const char *s = rt_host_fn_name(pc, &off);
         if (!s) s = plat_symbol(pc, &off);
-        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
-        else fprintf(stderr, "  #%-2d %016llx mhgurecomp+%llx\n", i, (unsigned long long)pc,
+        if (s) rt_log("  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
+        else rt_log("  #%-2d %016llx mhgurecomp+%llx\n", i, (unsigned long long)pc,
                      (unsigned long long)(exe ? pc - exe : 0));
     }
 }

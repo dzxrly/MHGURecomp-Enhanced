@@ -18,14 +18,15 @@ B        ?= build
 O        ?= obj
 CC       := clang
 CXX      := clang++
-GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA (Haswell or newer)
-GENFLAGS := -O1 -fno-strict-aliasing -ffp-contract=off -fno-math-errno -Wno-return-type -Wno-unused-label \
+# Default to SSE4.2 and POPCNT. Set GENARCH to -march=x86-64-v3 for an AVX2 build.
+GENARCH  ?= -march=x86-64-v2
+GENFLAGS := -O2 -fno-strict-aliasing -ffp-contract=off -fno-math-errno -Wno-return-type -Wno-unused-label \
             -Wno-parentheses-equality -Wno-unused-value -fvisibility=hidden -Iruntime $(GENARCH)
 
 GEN_SRC  := $(wildcard $(GEN)/main/*.c) $(wildcard $(GEN)/sdk/*.c)
 GEN_OBJ  := $(patsubst $(GEN)/%.c,$(O)/gen/%.o,$(GEN_SRC)) $(O)/gen/tools/gamelib_entry.o
 RT_SRC   := $(wildcard runtime/*.c) $(wildcard runtime/hle/*.c) $(wildcard runtime/services/*.c) $(wildcard runtime/net/*.c) \
-            runtime/nvn/objects.c runtime/nvn/cmdbuf.c runtime/nvn/nvn_args.c runtime/nvn/tegra.c runtime/nvn/formats.c \
+            runtime/nvn/objects.c runtime/nvn/bcn.c runtime/nvn/cmdbuf.c runtime/nvn/nvn_args.c runtime/nvn/tegra.c runtime/nvn/formats.c \
             runtime/nvn/backend_null.c runtime/nvn/astc.c runtime/nvn/maxwell/translate.c $(wildcard runtime/nvn/vulkan/*.c) \
             $(wildcard runtime/nvn/vulkan/temporal/*.c runtime/nvn/vulkan/temporal/*/*.c) \
             runtime/platform/$(PLATFORM).c
@@ -59,6 +60,23 @@ AV_DEPS  := $(FFMPEG_LIBS)
 AV_LIBS  :=
 endif
 
+# Zstandard compresses emulator room traffic. The bundled build is static and uses
+# the pinned upstream library. ZSTD=system uses the installed library instead.
+ZSTD          ?= bundled
+ZSTD_VER      := 1.5.7
+ZSTD_SHA256   := eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+ZSTD_TAR      := third_party/zstd/zstd-$(ZSTD_VER).tar.gz
+ZSTD_DIR      := $(O)/zstd-$(ZSTD_VER)
+ZSTD_FLAGS    := -O2 $(if $(filter windows,$(PLATFORM)),,-fPIC) -DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DZSTD_NO_TRACE -DXXH_NAMESPACE=ZSTD_
+ZSTD_AR       ?= llvm-ar
+ifeq ($(ZSTD),system)
+ZSTD_DEPS :=
+ZSTD_LIBS := -lzstd
+else
+ZSTD_DEPS := $(ZSTD_DIR)/lib/libzstd.a
+ZSTD_LIBS := $(ZSTD_DEPS)
+endif
+
 ifeq ($(PLATFORM),windows)
 EXE      := $(B)/mhgurecomp.exe
 OSFLAGS  := -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_RAND_S -D_POSIX_THREAD_SAFE_FUNCTIONS
@@ -66,7 +84,7 @@ GENFLAGS += -D_FILE_OFFSET_BITS=64
 # (the GCC runtime - libstdc++, libgcc, winpthreads - linked in: three DLLs fewer to ship, and their licenses ask no
 # more than their notices then; build/licenses has those)
 LDFLAGS  := -fuse-ld=lld -Wl,--stack,268435456 -lSDL3 $(AV_LIBS) -lvulkan-1 -lshaderc_shared -lwinmm -lversion -lole32 -lshell32 -luuid -lws2_32 \
-            -lbcrypt -lwintrust -lcrypt32 -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic \
+            -lbcrypt -lwintrust -lcrypt32 -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread $(ZSTD_LIBS) -lz -Wl,-Bdynamic \
             -Wl,--export-all-symbols -Wl,--out-implib,$(O)/mhgurecomp.dll.a
 GAMELIB  := $(B)/mhgugame.dll
 GAMELIB_LDFLAGS := -shared -fuse-ld=lld -static-libgcc $(O)/mhgurecomp.dll.a
@@ -81,7 +99,7 @@ EXE      := $(B)/mhgurecomp
 OSFLAGS  :=
 GENFLAGS += -fPIC
 FFMPEG_CONF += --enable-pic
-LDFLAGS  := -fuse-ld=lld -rdynamic -lSDL3 $(AV_LIBS) -lvulkan -lshaderc_shared -lpthread -ldl -lm
+LDFLAGS  := -fuse-ld=lld -rdynamic -lSDL3 $(AV_LIBS) -lvulkan -lshaderc_shared $(ZSTD_LIBS) -lz -lpthread -ldl -lm
 # The executable starts with glibc GLIBC_MAX or later (SteamOS, Debian 13): calls to the functions newer glibc versions
 # gave a new symbol version go to the old one (runtime/platform/linux.c), and the link checks that nothing newer is left.
 GLIBC_MAX  := 2.41
@@ -102,15 +120,29 @@ GAMELIB_SRCS := tools/gen.py tools/lifter.py tools/neon.py tools/nso.py tools/ga
 GAMELIB_ID := $(shell (sed 's/\r$$//' $(GAMELIB_SRCS) | sed 's/$$/\r/'; echo '$(GENFLAGS)') | sha256sum | cut -c1-16)
 # SHADER_ID: the shader translator, whose output cache/programs.bin keeps (runtime/nvn/vulkan/exec.c): the cache stays
 # valid across builds until the translator changes. (Line endings ignored: the same sources hash the same everywhere.)
-SHADER_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h
+SHADER_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/vulkan/hdr.c
 SHADER_ID := $(shell cat $(SHADER_SRCS) | tr -d '\r' | sha256sum | cut -c1-16)
 # Independent enhanced-edition version and reviewed upstream baseline. The updater
 # compares VERSION tags; the GitHub release title is VERSION-UPSTREAM_VERSION.
 VERSION ?= $(strip $(shell cat VERSION))
 UPSTREAM_VERSION := $(strip $(shell cat UPSTREAM_VERSION))
 
-RT_OBJ   = $(patsubst runtime/%.c,$(O)/rt/%.o,$(RT_SRC)) $(RT_CXX) $(O)/rt/overlay.o $(O)/rt/settings_panel.o $(IMGUI_OBJ) \
+RT_OBJ   = $(patsubst runtime/%.c,$(O)/rt/%.o,$(RT_SRC)) $(RYUSRV_OBJ) $(RT_CXX) $(ENET_OBJ) $(O)/rt/overlay.o $(O)/rt/settings_panel.o $(IMGUI_OBJ) \
            $(O)/updater/sha256.o
+# The Ryujinx LDN server this game can run itself (runtime/net/ryusrv/: C++)
+RYUSRV_OBJ := $(patsubst runtime/net/ryusrv/%.cpp,$(O)/rt/net/ryusrv/%.o,$(wildcard runtime/net/ryusrv/*.cpp))
+$(O)/rt/net/ryusrv/%.o: runtime/net/ryusrv/%.cpp $(wildcard runtime/net/ryusrv/*.h) runtime/net/ryusrv.h $(wildcard runtime/net/ryusrv/shim/*/*.h)
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++20 -O2 -g -Wall -Iruntime/net/ryusrv/shim -Iruntime/net/ryusrv $(if $(filter windows,$(PLATFORM)),-D_WIN32_WINNT=0x0A00) -c $< -o $@
+# ENet 1.3.18 (third_party/enet, MIT): the reliable UDP of suyu-family emulators' multiplayer rooms (runtime/net/room.c)
+ENET      := third_party/enet
+ENET_SRC  := $(addprefix $(ENET)/,callbacks.c compress.c host.c list.c packet.c peer.c protocol.c) \
+             $(ENET)/$(if $(filter windows,$(PLATFORM)),win32.c,unix.c)
+ENET_OBJ  := $(patsubst $(ENET)/%.c,$(O)/enet/%.o,$(ENET_SRC))
+ENETFLAGS := -O2 -g -w -I$(ENET)/include $(if $(filter windows,$(PLATFORM)),,-DHAS_FCNTL -DHAS_POLL -DHAS_GETADDRINFO -DHAS_GETNAMEINFO -DHAS_INET_PTON -DHAS_INET_NTOP -DHAS_MSGHDR_FLAGS -DHAS_SOCKLEN_T)
+$(O)/enet/%.o: $(ENET)/%.c $(wildcard $(ENET)/include/enet/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(ENETFLAGS) -c $< -o $@
 # (updater/sha256.c: runtime/net/ldn.c hashes the matchmaking key with it)
 # Dear ImGui with cimgui's C API (third_party/cimgui: Forge plugins' ImGui, runtime/forge_imgui.c, overlay.cpp)
 IMGUI    := third_party/cimgui
@@ -123,7 +155,7 @@ IMGUI_OBJ := $(patsubst $(IMGUI)/%.cpp,$(O)/imgui/%.o,$(IMGUI_SRC))
 IMGUIFLAGS := -O2 -g -fvisibility=hidden -DCIMGUI_NO_EXPORT -I$(IMGUI) -I$(IMGUI)/imgui
 # (vendored VulkanMemoryAllocator fallback: -I on a missing dir is ignored, so MSYS2 builds
 # with the system vulkan-memory-allocator package are unaffected)
-RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Ithird_party/vk_mem_alloc -I$(IMGUI) $(OSFLAGS)
+RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Ithird_party/vk_mem_alloc -I$(IMGUI) -I$(ENET)/include $(OSFLAGS)
 # FSR 3.1 temporal upscaler (runtime/nvn/vulkan/temporal/fsr.c): third_party/fsr-vulkan = AMD FidelityFX SDK 1.1.4's FSR 3.1.4
 # upscaler (host scheduler, Vulkan backend, its GLSL) + a portable C wrapper, all MIT. No AMD binaries: the shaders are
 # compiled with shaderc from the embedded GLSL when first used (src/ffx_fsr3_shaderblobs.cpp), linked into the executable.
@@ -173,7 +205,7 @@ all: $(EXE) $(if $(GEN_SRC),$(GAMELIB)) $(UPDATER) $(if $(filter windows,$(PLATF
 .PHONY: test-rom-version
 test-rom-version:
 	@mkdir -p $(O)/settings-test
-	$(CC) $(RTFLAGS) tests/test_rom_version.c runtime/rom_version.c updater/sha256.c -o $(O)/settings-test/test-rom-version$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_rom_version.c runtime/log.c runtime/rom_version.c updater/sha256.c -o $(O)/settings-test/test-rom-version$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-rom-version$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/rom-fixture
 
 .PHONY: test-release-packaging
@@ -206,7 +238,7 @@ test-engine-modules:
 	printf 'int unrelated;\n' > $(ENGMOD_TEST)/t/notamodule.c
 	$(ENGMOD_CC) $(ENGMOD_TEST)/t/notamodule.c -o $(ENGMOD_TEST)/t/notamodule/notamodule.$(ENGMOD_EXT)
 	printf '\357\273\277good\n# the loader test\n  badapi  \nnoapi\ndeclines\nnotamodule\nnosuch\n../evil\ngood\n' > $(ENGMOD_TEST)/t/enabled.txt
-	$(CC) $(RTFLAGS) tests/test_engine_module.c runtime/engine_module.c runtime/config.c runtime/config_store.c -lSDL3 -lm -o $(ENGMOD_TEST)/test-engine-module$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_engine_module.c runtime/engine_module.c runtime/log.c runtime/config.c runtime/config_store.c -lSDL3 -lm -o $(ENGMOD_TEST)/test-engine-module$(if $(filter windows,$(PLATFORM)),.exe)
 	MHGU_ENGINE_MODULES_DIR=$(ENGMOD_TEST)/t $(ENGMOD_TEST)/test-engine-module$(if $(filter windows,$(PLATFORM)),.exe) > $(ENGMOD_TEST)/t/out.txt 2>&1 || { cat $(ENGMOD_TEST)/t/out.txt; exit 1; }
 	@cat $(ENGMOD_TEST)/t/out.txt
 	@for want in 'good: starting' 'good: loaded (Example' '\[example\] port test-version' 'badapi: built for engine module API 99' \
@@ -229,7 +261,7 @@ test-forge-canvas: $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/i
 	$(CXX) $(IMGUIFLAGS) -Iruntime -fuse-ld=lld $(if $(filter windows,$(PLATFORM)),-static) tests/test_forge_canvas.cpp $^ $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -o $(O)/settings-test/test-forge-canvas$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-forge-canvas$(if $(filter windows,$(PLATFORM)),.exe)
 
-test-forge-draw-vertices: $(filter-out $(O)/imgui/imgui/backends/%,$(IMGUI_OBJ))
+test-forge-draw-vertices: $(filter-out $(O)/imgui/imgui/backends/%,$(IMGUI_OBJ)) $(O)/rt/log.o
 	@mkdir -p $(O)/settings-test
 	$(CC) $(RTFLAGS) -DCIMGUI_NO_EXPORT -ffunction-sections -fdata-sections -c tests/test_forge_draw_vertices.c -o $(O)/settings-test/forge-draw-vertices.o
 	$(CXX) -fuse-ld=lld -Wl,--gc-sections $(if $(filter windows,$(PLATFORM)),-static) $(O)/settings-test/forge-draw-vertices.o $^ $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -o $(O)/settings-test/test-forge-draw-vertices$(if $(filter windows,$(PLATFORM)),.exe)
@@ -243,23 +275,23 @@ test-hud-layout:
 
 test-camera-aspect:
 	@mkdir -p $(O)/settings-test
-	$(CC) $(RTFLAGS) tests/test_camera_aspect.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-camera-aspect$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_camera_aspect.c runtime/log.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-camera-aspect$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-camera-aspect$(if $(filter windows,$(PLATFORM)),.exe)
 
 test-cheats:
 	@mkdir -p $(O)/settings-test/cheats
-	$(CC) $(RTFLAGS) tests/test_cheats.c runtime/cheats.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -o $(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_cheats.c runtime/log.c runtime/cheats.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -o $(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/cheats
 	$(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/cheats reload
 
 test-interpreter:
 	@mkdir -p $(O)/settings-test
-	$(CC) $(RTFLAGS) tests/test_interpreter.c runtime/interp.c runtime/jit_mem.c runtime/simd_int.c runtime/neon.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_interpreter.c runtime/log.c runtime/interp.c runtime/jit_mem.c runtime/simd_int.c runtime/neon.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
 
 test-settings:
 	@mkdir -p $(O)/settings-test
-	$(CC) $(RTFLAGS) tests/test_settings.c runtime/config.c runtime/config_store.c -lSDL3 -lm -o $(O)/settings-test/test-settings$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) tests/test_settings.c runtime/log.c runtime/config.c runtime/config_store.c -lSDL3 -lm -o $(O)/settings-test/test-settings$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-settings$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/settings.ini
 
 .PHONY: test-item-box
@@ -283,12 +315,16 @@ test-keyboard-mouse:
 test-keyboard-mouse-assets:
 	$(PY) tests/test_keyboard_mouse_assets.py
 
-$(O)/gen/%.o: $(GEN)/%.c runtime/cpu.h runtime/vfp.h runtime/neon_rt.h
+$(O)/gen/%.o: $(GEN)/%.c runtime/cpu.h runtime/vfp.h runtime/neon_rt.h $(O)/genflags.id
 	@mkdir -p $(dir $@)
 	@$(CC) $(GENFLAGS) -c $< -o $@
 
 
 # the id as a file, rewritten only when it changes: both sides of the library interface rebuild together
+$(O)/genflags.id: FORCE
+	@mkdir -p $(O)
+	@[ "$$(cat $@ 2>/dev/null)" = '$(GENFLAGS)' ] || echo '$(GENFLAGS)' > $@
+
 $(O)/gamelib.id: FORCE
 	@mkdir -p $(O); [ "$$(cat $@ 2>/dev/null)" = '$(GAMELIB_ID)' ] || echo '$(GAMELIB_ID)' > $@
 
@@ -317,10 +353,10 @@ $(O)/rt/overlay.o: runtime/overlay.cpp runtime/overlay.h runtime/forge.h runtime
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) $(if $(filter 1,$(NULL_GPU)),-DMHGU_NULL_BACKEND) -Wall -Iruntime -c $< -o $@
 
-$(O)/rt/settings_panel.o: runtime/settings_panel.cpp runtime/settings_panel.h runtime/modorder.h runtime/config.h runtime/settings_locale.h runtime/settings_icons.h runtime/app_actions.h runtime/overlay.h runtime/net/net.h \
+$(O)/rt/settings_panel.o: runtime/settings_panel.cpp $(O)/version.id runtime/settings_panel.h runtime/modorder.h runtime/config.h runtime/settings_locale.h runtime/settings_icons.h runtime/app_actions.h runtime/overlay.h runtime/net/net.h \
                          runtime/keymap.h runtime/keyboard_mouse_input.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
+	$(CXX) $(IMGUIFLAGS) -DMHGU_VERSION='"$(VERSION)"' -Wall -Iruntime -c $< -o $@
 
 $(O)/imgui/%.o: $(IMGUI)/%.cpp
 	@mkdir -p $(dir $@)
@@ -353,16 +389,16 @@ $(O)/updater-icon.res.o: extras/icon/mhgurecomp-updater.rc extras/icon/mhgurecom
 	@mkdir -p $(@D)
 	cd extras/icon && $(WINDRES) -i mhgurecomp-updater.rc -o "$(abspath $@)"
 
-$(EXE): $(RT_OBJ) $(AV_DEPS) $(ICON_RES)
+$(EXE): $(RT_OBJ) $(AV_DEPS) $(ICON_RES) $(ZSTD_DEPS)
 	@mkdir -p $(dir $@)
-	$(CXX) -o $@ $^ $(LDFLAGS)
+	$(CXX) -o $@ $(filter-out $(ZSTD_DEPS),$^) $(LDFLAGS)
 	$(GLIBC_CHECK)
 
 # The updater (updater/updater.c): started in place of the game, it installs the latest release and starts the game.
 UPD_OBJ  := $(patsubst updater/%.c,$(O)/updater/%.o,$(wildcard updater/*.c))
 $(O)/updater/%.o: updater/%.c updater/updater.h $(O)/version.id
 	@mkdir -p $(dir $@)
-	$(CC) -O2 -g -Wall $(OSFLAGS) -DMHGU_VERSION='"$(VERSION)"' -c $< -o $@
+	$(CC) $(CPPFLAGS) -O2 -g -Wall $(OSFLAGS) -DMHGU_VERSION='"$(VERSION)"' -c $< -o $@
 $(UPDATER): $(UPD_OBJ) $(UPD_ICON_RES)
 	@mkdir -p $(dir $@)
 	$(CC) -o $@ $^ $(UPD_LDFLAGS)
@@ -402,6 +438,31 @@ $(O)/rt/hle/movie.o: $(FFMPEG_DIR)/.built
 $(O)/rt/hle/movie.o: RTFLAGS += -I$(FFMPEG_DIR)/include
 endif
 
+$(ZSTD_TAR):
+	@mkdir -p $(dir $@)
+	curl -fL --retry 3 -o $@.part https://github.com/facebook/zstd/releases/download/v$(ZSTD_VER)/zstd-$(ZSTD_VER).tar.gz
+	echo "$(ZSTD_SHA256)  $@.part" | sha256sum -c -
+	mv -f $@.part $@
+
+# the bundled zstd: its library's sources (common, compress, decompress; no assembly, no legacy formats) compiled with
+# this build's compiler into $(ZSTD_DIR)/lib/libzstd.a, its headers into $(ZSTD_DIR)/include
+$(ZSTD_DIR)/.built: $(ZSTD_TAR)
+	mkdir -p $(ZSTD_DIR)/src $(ZSTD_DIR)/obj $(ZSTD_DIR)/lib $(ZSTD_DIR)/include
+	tar -xzf $< -C $(ZSTD_DIR)/src --strip-components=1 zstd-$(ZSTD_VER)/lib zstd-$(ZSTD_VER)/LICENSE  # (only these: its tests hold symlinks, which MSYS2's tar can't make)
+	@cd $(ZSTD_DIR) && for f in src/lib/common/*.c src/lib/compress/*.c src/lib/decompress/*.c; do \
+	    $(CC) $(ZSTD_FLAGS) -c $$f -o obj/$$(basename $$f .c).o || exit 1; done
+	$(ZSTD_AR) rcs $(ZSTD_DIR)/lib/libzstd.a $(ZSTD_DIR)/obj/*.o
+	cp $(ZSTD_DIR)/src/lib/zstd.h $(ZSTD_DIR)/src/lib/zstd_errors.h $(ZSTD_DIR)/include/
+	touch $@
+	@echo "zstd: zstd $(ZSTD_VER) built in $(ZSTD_DIR)"
+
+$(ZSTD_DIR)/lib/libzstd.a: $(ZSTD_DIR)/.built ;
+
+ifneq ($(ZSTD),system)
+$(O)/rt/net/room.o $(O)/rt/net/roomsrv.o: $(ZSTD_DIR)/.built
+$(O)/rt/net/room.o $(O)/rt/net/roomsrv.o: RTFLAGS += -I$(ZSTD_DIR)/include
+endif
+
 # The licenses a copy of the game folder must carry, in $(B)/licenses: this program's own (LICENSE) and its
 # THIRD_PARTY_NOTICES (code compiled in: LAS Recomp, Dear ImGui, cimgui, VulkanMemoryAllocator), FFmpeg's LGPL (in the
 # executable), and on Windows those of the MSYS2 packages behind the DLLs bundled and the libraries linked in
@@ -413,7 +474,7 @@ $(B)/pipelines.list: extras/pipelines.list
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-licenses: $(B)/licenses/LICENSE.txt $(B)/licenses/THIRD_PARTY_NOTICES.txt $(if $(AV_DEPS),$(B)/licenses/FFmpeg.txt)
+licenses: $(B)/licenses/LICENSE.txt $(B)/licenses/THIRD_PARTY_NOTICES.txt $(if $(AV_DEPS),$(B)/licenses/FFmpeg.txt) $(if $(ZSTD_DEPS),$(B)/licenses/zstd.txt)
 $(B)/licenses/%.txt: %
 	@mkdir -p $(dir $@)
 	cp $< $@
@@ -424,6 +485,12 @@ $(B)/licenses/FFmpeg.txt: $(FFMPEG_DIR)/.built
 	   echo "https://ffmpeg.org/releases/ffmpeg-$(FFMPEG_VER).tar.xz, built with the options in this program's Makefile (FFMPEG_CONF);"; \
 	   echo "the program's own source is at https://github.com/dzxrly/MHGURecomp-Enhanced, to rebuild it with a changed FFmpeg."; \
 	   echo; cat $(FFMPEG_DIR)/src/COPYING.LGPLv2.1; } > $@
+
+$(B)/licenses/zstd.txt: $(ZSTD_DIR)/.built
+	@mkdir -p $(dir $@)
+	@{ echo "This program contains zstd $(ZSTD_VER) (its library), linked statically, under the BSD license (below). Its source code"; \
+	   echo "is https://github.com/facebook/zstd/releases/download/v$(ZSTD_VER)/zstd-$(ZSTD_VER).tar.gz."; \
+	   echo; cat $(ZSTD_DIR)/src/LICENSE; } > $@
 
 $(GAMELIB): $(GEN_OBJ) | $(EXE)
 	@mkdir -p $(O)
@@ -440,7 +507,7 @@ PY := $(firstword $(wildcard tools/venv/Scripts/python.exe) $(wildcard tools/ven
 # log.txt are written only when the game runs). run-game.bat runs it with those in run/ (MHGU_HOME), not here.
 # (--with: MSYS2 packages linked into the executable or into a bundled DLL, whose licenses go along too: the static
 # GCC runtime, VulkanMemoryAllocator, and glslang / SPIRV-Tools inside shaderc's DLL)
-LICENSE_PKGS := libstdc++ libgcc libwinpthread vulkan-memory-allocator glslang spirv-tools zlib
+LICENSE_PKGS := libstdc++ libgcc libwinpthread vulkan-memory-allocator glslang spirv-tools zlib $(if $(filter system,$(ZSTD)),zstd)
 bundle: $(EXE) $(if $(GEN_SRC),$(GAMELIB)) $(UPDATER)
 	@$(PY) tools/bundle_dlls.py "$$(cygpath -m "$$(dirname "$$(command -v $(CC))")")" $(B) $^ $(if $(GEN_SRC),,$(wildcard $(GAMELIB))) \
 	    --licenses $(B)/licenses --with $(LICENSE_PKGS)
@@ -487,9 +554,9 @@ dist: all
 
 # Exercise real ImGui navigation without a game dump or graphics device.
 .PHONY: test-settings-panel
-test-settings-panel: $(O)/rt/settings_panel.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o
+test-settings-panel: $(O)/rt/settings_panel.o $(O)/rt/log.o $(O)/rt/forge_keybinds.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o
 	@mkdir -p $(O)/settings-test
-	$(CXX) $(IMGUIFLAGS) -Iruntime tests/test_settings_panel.cpp $^ -lSDL3 -o $(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CXX) $(IMGUIFLAGS) -Iruntime tests/test_settings_panel.cpp $^ -lSDL3 $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -o $(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)
 
 # Translation coverage for both host-menu languages; no game files required.

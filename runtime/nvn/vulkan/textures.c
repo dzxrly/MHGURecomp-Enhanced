@@ -222,10 +222,43 @@ void vk_defer_view(VkImageView v) { vk_framebuffers_forget_view(v); defer((Dead)
 void vk_defer_framebuffer(VkFramebuffer f) { defer((Dead){.fb = f}); }
 void vk_defer_buffer(VkBuffer b, VmaAllocation mem) { defer((Dead){.buf = b, .mem = mem}); }
 
+// ---- resolution scaling (config.c: g_rscale above 1)
+// The game renders at g_render_size; its screen-sized render targets are made g_rscale times larger here, and exec.c
+// maps the guest's pixel units onto them (viewports, scissors, copies, the shaders' texel coordinates and FragCoord
+// through the rscale table). Scaled: 2D render targets (NVN's COMPRESSIBLE flag, which every target the game makes has
+// and its loaded textures don't) of the render size or a halving of it (1920x1080, 960x540 ... 60x33 in the game's
+// bloom chain: rounded down, or up). Not the shadow maps (their own sizes) nor the handheld-size twins the game makes
+// at the same storage (1280x720 and its halvings: never rendered to while docked).
+static bool tex_scalable(const NvnTexture *t) {
+    if (t->target != 1 || t->samples > 1 || !(t->flags & 8) || !t->width || !t->height) return false;
+    for (int k = 0; k < 8; k++) {
+        uint32_t m = (1u << k) - 1, w0 = g_render_size[0] >> k, h0 = g_render_size[1] >> k;
+        uint32_t w1 = (g_render_size[0] + m) >> k, h1 = (g_render_size[1] + m) >> k;
+        if (!w0 || !h0) break;
+        if ((t->width == w0 || t->width == w1) && (t->height == h0 || t->height == h1)) return true;
+    }
+    return false;
+}
+
+static bool rt_size(const NvnTexture *t, uint32_t *w, uint32_t *h) {
+    if (g_rscale[0] > 1.0f || g_rscale[1] > 1.0f) {
+        if (!tex_scalable(t)) return false;
+        *w = (uint32_t)lroundf(*w * g_rscale[0]);
+        *h = (uint32_t)lroundf(*h * g_rscale[1]);
+        if (!*w) *w = 1;
+        if (!*h) *h = 1;
+        return true;
+    }
+    vk_graphics_target_size(t, w, h);
+    return false;
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
-    if (b->gpu_owned) vk_graphics_target_size(t, &tw, &th);
+    bool scaled = b->gpu_owned && rt_size(t, &tw, &th);
+    b->sx = scaled ? (float)tw / t->width : 1.0f;
+    b->sy = scaled ? (float)th / t->height : 1.0f;
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
     switch (t->target) {
@@ -263,7 +296,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             vf = VK_FORMAT_R8G8B8A8_UNORM;
         }
     }
-    if (b->wide) vf = VK_FORMAT_R16G16B16A16_UNORM;
+    if (b->wide) vf = vk_wide_format(b->wide);
     bool depthfmt = renderer_format_is_depth(t->format);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -613,7 +646,10 @@ void vk_rt_resize(NvnTexture *t) {
     TexBackend *b = tex_backend(t);
     if (!b->gpu_owned) return;
     uint32_t w = t->width, h = t->height;
-    vk_graphics_target_size(t, &w, &h);
+    bool scaled = rt_size(t, &w, &h);
+    // The same backing size can acquire or lose baseline-scaling semantics after a live switch.
+    b->sx = scaled ? (float)w / t->width : 1.0f;
+    b->sy = scaled ? (float)h / t->height : 1.0f;
     if (w == b->width && h == b->height) return;
     vk_ms_resolve(b);
     destroy_image(b);
@@ -623,19 +659,19 @@ void vk_rt_resize(NvnTexture *t) {
 
 // (exec.c begin_pass, outside a render pass, before t is rendered to) An RGBA8 2D target re-made wide or back to
 // RGBA8 (SmoothGradients turned off, or it turns out to be FSR's input), its contents blitted over.
-void vk_rt_widen(NvnTexture *t, bool on) {
+void vk_rt_widen(NvnTexture *t, int on) {
     if (t->format != 0x25 || t->target != 1) return;
     TexBackend *b = tex_backend(t);
-    if (b->wide == on || b->format != (b->wide ? VK_FORMAT_R16G16B16A16_UNORM : VK_FORMAT_R8G8B8A8_UNORM)) return;
+    if (b->wide == on || b->format != vk_wide_format(b->wide)) return;
     if (b->pending_rgba) upload_pending(b);
     vk_ms_resolve(b);
     if (b->ms) { destroy_image(b->ms); free(b->ms); b->ms = NULL; }
     b->ms_valid = b->ms_dirty = false;
     views_forget(b);
     TexBackend old = *b;
-    b->wide = on;
+    b->wide = (uint8_t)on;
     create_image(t, b);
-    b->wide = b->format == VK_FORMAT_R16G16B16A16_UNORM;  // (creation failed: RGBA8 after all)
+    if (b->format != vk_wide_format(on)) b->wide = WIDE_NONE;  // (creation failed: RGBA8 after all)
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     VkImageBlit r[16];
@@ -828,10 +864,25 @@ static VkCompareOp compare_op(uint32_t f) {
     }
 }
 
-typedef struct CachedSampler { VkSampler sampler; float lod_bias; struct CachedSampler *next; } CachedSampler;
-VkSampler vk_sampler(NvnSamplerDesc *d) {
+// The anisotropy a sampler gets: the game's own, raised to [Graphics] AnisotropicFiltering on mipmapped textures with a
+// linear minifying filter (never lowered; shadow-map compares and point-sampled lookups stay as the game has them), within
+// what the GPU allows. (The game asks for it on very few samplers: in a quest one of about 14 has 16x, the rest 1x.)
+// Not raised for a flat draw (raise false: no depth test, the HUD, menus, the loading screen): a screen-facing picture
+// gains nothing from it, and the loading backdrop's tiles (one 1024x1024 mipmapped atlas through the game's trilinear
+// repeat sampler, slightly minified) showed light seams where they meet with it, flickering as they scroll.
+static float sampler_aniso(const NvnSamplerDesc *d, bool raise) {
+    int af = config_live_aniso();
+    if (!af) return 1;  // (debug, the control file's "af 0": none at all, to compare)
+    float a = d->max_aniso > 1 ? d->max_aniso : 1;
+    if (raise && af > a && (d->min_filter == 3 || d->min_filter == 5) && !d->compare_mode) a = (float)af;
+    return fminf(a, g_vk.max_aniso);
+}
+
+typedef struct CachedSampler { VkSampler sampler; float lod_bias, aniso; struct CachedSampler *next; } CachedSampler;
+VkSampler vk_sampler(NvnSamplerDesc *d, bool raise_aniso) {
+    float aniso = sampler_aniso(d, raise_aniso);
     for (CachedSampler *cached = d->backend; cached; cached = cached->next)
-        if (cached->lod_bias == g_fsr_lod_bias) return cached->sampler;
+        if (cached->lod_bias == g_fsr_lod_bias && cached->aniso == aniso) return cached->sampler;
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
@@ -858,7 +909,7 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     if (mf > 1) si.mipLodBias += g_fsr_lod_bias;  // (FSR: textures as sharp as at the output size; config.c)
     const char *force = getenv("MHGU_TEX_LOD");  // (debug) mipmapped samplers: only this level (shows mip contents)
     if (force && mf > 1) { si.minLod = si.maxLod = (float)atof(force); si.mipLodBias = 0; }
-    if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
+    if (aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = aniso; }
     if (d->compare_mode) { si.compareEnable = VK_TRUE; si.compareOp = compare_op(d->compare_func); }
     VkSamplerCustomBorderColorCreateInfoEXT cb = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
     if (border) {  // the standard colours; others need VK_EXT_custom_border_color (else the nearest standard one)
@@ -883,7 +934,7 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
             d->wrap[1], d->wrap[2], d->lod_min, d->lod_max, d->lod_bias, d->max_aniso, d->compare_mode);
     CachedSampler *cached = malloc(sizeof *cached);
     if (!cached) FATAL("cannot cache a sampler\n");
-    *cached = (CachedSampler){s, g_fsr_lod_bias, d->backend};
+    *cached = (CachedSampler){s, g_fsr_lod_bias, aniso, d->backend};
     d->backend = cached;
     return s;
 }

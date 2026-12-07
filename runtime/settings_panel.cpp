@@ -10,6 +10,8 @@
 #include "item_box_model.h"
 #include "overlay.h"
 #include "keymap.h"
+#include "forge_keybinds.h"
+#include "platform.h"
 #include "modorder.h"
 #include "net/net.h"
 #include "imgui_internal.h"
@@ -30,7 +32,7 @@
 #include <vector>
 
 namespace {
-enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture };
+enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, PadPick, Changelog };
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -98,6 +100,12 @@ struct State {
 } s;
 std::atomic<bool> request_exit, request_back, is_dirty, is_confirming, is_capturing;
 bool forge_requested;
+static char *capture_field;
+static size_t capture_size;
+static const char *capture_title;
+static std::atomic<bool> capture_controller{false};
+static SDL_SpinLock controller_lock;
+static char controller_choice[160];
 std::atomic<int> captured_key{-1}; // (the key pressed while the chat key is being chosen; -1: none yet)
 const char *tr(const char *text) { return settings_text(config_resolve_language(s.draft.language), text); }
 std::string fmt(const char *text, ...) {
@@ -163,6 +171,11 @@ struct Mods {
     bool boot_set = false;
     std::shared_ptr<ScanResult> scan;
 } mods;
+std::string mod_title(const std::string &name) {
+    char buffer[512];
+    return plat_utf8_path(name.c_str(), buffer, sizeof buffer);
+}
+
 bool same_mods(const std::vector<ModEntry> &a, const std::vector<ModEntry> &b) {
     if (a.size() != b.size())
         return false;
@@ -305,6 +318,14 @@ bool equal(const Config &a, const Config &b) {
     SAME(share_urgent);
     SAME(share_deviant);
     SAME(lag_compensation);
+    SAME(ldn_direct);
+    SAME(discord);
+    SAME(discord_hunter);
+    SAME(ldn_ryu_serve);
+    SAME(ldn_ryu_serve_port);
+    SAME(ldn_room_serve);
+    SAME(ldn_room_serve_port);
+    SAME(ldn_room_host);
     SAME(ldn_friend_requests);
     SAME(ldn_friend_online_notices);
     SAME(ldn_friend_hub_notices);
@@ -313,7 +334,28 @@ bool equal(const Config &a, const Config &b) {
     SAME(vsync);
     SAME(shader_prewarm);
     SAME(draw_distance);
+    SAME(aniso);
     SAME(smooth_gradients);
+    SAME(fix_kerning);
+    SAME(bold_text);
+    SAME(aniso);
+    SAME(hdr);
+    SAME(hdr_peak);
+    SAME(hdr_game);
+    SAME(hdr_ui);
+    SAME(hdr_tonemap);
+    SAME(hdr_gamma);
+    SAME(hdr_exposure);
+    SAME(hdr_highlights);
+    SAME(hdr_shadows);
+    SAME(hdr_contrast);
+    SAME(hdr_saturation);
+    SAME(hdr_highlight_saturation);
+    SAME(hdr_flare);
+    SAME(hdr_bloom);
+    SAME(hdr_scene);
+    SAME(hdr_format);
+    SAME(hdr_analysis);
     SAME(msaa);
     SAME(fxaa);
     SAME(fxaa_mode);
@@ -329,7 +371,15 @@ bool equal(const Config &a, const Config &b) {
     SAME(background_input);
     SAME(combo_window);
     SAME(volume);
+    SAME(fix_walk_cycle);
+    SAME(stick_deadzone[0]);
+    SAME(stick_deadzone[1]);
+    SAME(title_back_exit);
+    SAME(quest_hold_send);
+    SAME(backups_on);
+    SAME(save_backups);
     SAME(mute_in_background);
+    SAME(audio_output);
     SAME(button_icons);
     SAME(menu_theme);
     SAME(language);
@@ -342,6 +392,13 @@ bool equal(const Config &a, const Config &b) {
 #undef SAME
     if (strcmp(a.ldn_join, b.ldn_join) || strcmp(a.ldn_server, b.ldn_server) || strcmp(a.ldn_key, b.ldn_key) ||
         strcmp(a.chat_key, b.chat_key) || strcmp(a.save_location, b.save_location))
+        return false;
+    if (strcmp(a.ldn_ryu_servers, b.ldn_ryu_servers) || strcmp(a.ldn_ryu_host, b.ldn_ryu_host) ||
+        strcmp(a.ldn_ryu_pass, b.ldn_ryu_pass) || strcmp(a.ldn_room_server, b.ldn_room_server) ||
+        strcmp(a.ldn_room_pass, b.ldn_room_pass) || strcmp(a.ldn_room_nick, b.ldn_room_nick) ||
+        strcmp(a.audio_device, b.audio_device) || strcmp(a.controller, b.controller) ||
+        strcmp(a.pause_key, b.pause_key) || strcmp(a.forge_key, b.forge_key) ||
+        strcmp(a.backup_location, b.backup_location))
         return false;
     for (int n = 0; n < 4; ++n)
         if (a.hp.scale[n] != b.hp.scale[n])
@@ -602,6 +659,73 @@ void action(std::vector<Row> &rows, const std::string &id, const std::string &na
     r.enabled = enabled;
     rows.push_back(std::move(r));
 }
+// This version's release notes (Application: What's new): update/changelog.txt, which the updater writes when it installs
+// a release (updater/updater.c save_changelog), as plain text after the version on its first line. Empty: there are
+// none, or they are another version's (a release installed by hand). Read once: only the updater changes the file.
+const std::string &changelog() {
+    static std::string notes;
+    static bool read = false;
+    if (!read) {
+        read = true;
+        size_t n = 0;
+        char *data = (char *)SDL_LoadFile("update/changelog.txt", &n);
+        if (data) {
+            std::string all(data, n);
+            SDL_free(data);
+            size_t nl = all.find('\n');
+            std::string version = all.substr(0, nl);
+            if (!version.empty() && version.back() == '\r')
+                version.pop_back();
+            if (nl != std::string::npos && version == MHGU_VERSION)
+                notes = all.substr(nl + 1);
+        }
+    }
+    return notes;
+}
+// The notes in a box under the view's title, at most room high: it scrolls with the mouse wheel, up / down (the D-pad,
+// the left stick, the arrow keys) and Page Up / Page Down. "- " lines are bullets, indented by their leading spaces.
+void changelog_box(float room) {
+    const std::string &notes = changelog();
+    float font = ImGui::GetFontSize();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, std::max(room, font * 6)));
+    if (ImGui::BeginChild("##changelog", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoNav)) {
+        for (size_t i = 0; i < notes.size();) {
+            size_t j = notes.find('\n', i);
+            if (j == std::string::npos)
+                j = notes.size();
+            std::string line = notes.substr(i, j - i);
+            i = j + 1;
+            size_t lead = line.find_first_not_of(" \t");
+            if (lead == std::string::npos) {
+                ImGui::Dummy(ImVec2(1, font * .4f));
+                continue;
+            }
+            int spaces = 0;
+            for (size_t k = 0; k < lead; ++k)
+                spaces += line[k] == '\t' ? 4 : 1;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (spaces + 2) / 4 * font * 1.5f);
+            if (!line.compare(lead, 2, "- ")) {
+                ImGui::Bullet();  // (it stays on the line: the text wraps under its own first word)
+                ImGui::TextWrapped("%s", line.c_str() + lead + 2);
+            } else
+                ImGui::TextWrapped("%s", line.c_str() + lead);
+        }
+        float dy = 0, step = font * 25 * ImGui::GetIO().DeltaTime;
+        if (ImGui::IsKeyDown(ImGuiKey_DownArrow) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown) ||
+            ImGui::IsKeyDown(ImGuiKey_GamepadLStickDown))
+            dy += step;
+        if (ImGui::IsKeyDown(ImGuiKey_UpArrow) || ImGui::IsKeyDown(ImGuiKey_GamepadDpadUp) ||
+            ImGui::IsKeyDown(ImGuiKey_GamepadLStickUp))
+            dy -= step;
+        if (ImGui::IsKeyPressed(ImGuiKey_PageDown))
+            dy += ImGui::GetWindowHeight() * .9f;
+        if (ImGui::IsKeyPressed(ImGuiKey_PageUp))
+            dy -= ImGui::GetWindowHeight() * .9f;
+        if (dy)
+            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + dy, 0.f, ImGui::GetScrollMaxY()));
+    }
+    ImGui::EndChild();
+}
 // A text setting (a char array of the draft, size bytes) typed on the on-screen keyboard; shown: its row's value
 void text(std::vector<Row> &rows, const char *id, const char *name, char *field, size_t size, const std::string &shown,
           const char *key) {
@@ -732,23 +856,106 @@ void network_friends(std::vector<Row> &rows) {
     }
 }
 // The key that opens a line of chat; red when the keyboard controls already use it (keymap.h)
-void chat_key_row(std::vector<Row> &rows) {
+void shortcut_row(std::vector<Row> &rows, const char *id, const char *label, const char *key_name,
+                  const char *title, char *field, size_t size) {
     Row r;
-    r.id = "chat.key";
-    r.title = tr("Chat key");
-    keyed(r, ini("ChatKey"));
-    SDL_Scancode key = SDL_GetScancodeFromName(s.draft.chat_key);
-    r.value = key != SDL_SCANCODE_UNKNOWN ? s.draft.chat_key : tr("None");
-    if (const char *use = key != SDL_SCANCODE_UNKNOWN ? key_in_use((int)key) : nullptr) {
+    r.id = id;
+    r.title = tr(label);
+    keyed(r, key_name);
+    SDL_Scancode key = SDL_GetScancodeFromName(field);
+    r.value = key != SDL_SCANCODE_UNKNOWN ? field : tr("None");
+    const char *use = key != SDL_SCANCODE_UNKNOWN ? key_in_use((int)key) : nullptr;
+    if (key != SDL_SCANCODE_UNKNOWN && key == SDL_GetScancodeFromName(s.draft.forge_key) && field != s.draft.forge_key)
+        use = "Forge menu";
+    if (key != SDL_SCANCODE_UNKNOWN && key == SDL_GetScancodeFromName(s.draft.pause_key) && field != s.draft.pause_key)
+        use = "Pause/Suspend";
+    if (use && strcmp(use, label)) {
         r.value += std::string(" (") + tr("in use:") + " " + tr(use) + ")";
         r.warn = true;
     }
-    r.activate = []() {
+    r.activate = [field, size, title]() {
+        capture_field = field;
+        capture_size = size;
+        capture_title = title;
         captured_key = -1;
         push(View::KeyCapture, "capture.cancel");
     };
     rows.push_back(std::move(r));
 }
+void controller_row(std::vector<Row> &rows) {
+    HostPad pads[8];
+    int count = host_input_controllers(pads, 8);
+    std::vector<std::string> labels{tr("Auto")}, values{"Auto"};
+    const char *current = s.draft.controller;
+    auto controller_id = [](const std::string &value) {
+        size_t first = value.find(' ');
+        return first == std::string::npos ? value : value.substr(0, value.find(' ', first + 1));
+    };
+    int selected = !*current || !SDL_strcasecmp(current, "Auto") ? 0 : -1;
+    for (int i = 0; i < count; i++) {
+        values.emplace_back(pads[i].value);
+        labels.emplace_back(pads[i].label);
+        if (controller_id(current) == controller_id(pads[i].value)) selected = i + 1;
+    }
+    if (selected < 0) {
+        selected = (int)values.size();
+        values.emplace_back(current);
+        labels.push_back(std::string(current) + " (" + tr("not connected") + ")");
+    }
+    labels.emplace_back(tr("Press a button on it"));
+    add_choice(rows, "controller", "Controller", selected, labels, [values](int index) {
+        if (index == (int)values.size()) {
+            SDL_LockSpinlock(&controller_lock);
+            controller_choice[0] = 0;
+            SDL_UnlockSpinlock(&controller_lock);
+            push(View::PadPick, "padpick.cancel");
+        } else {
+            SDL_strlcpy(s.draft.controller, values[index].c_str(), sizeof s.draft.controller);
+        }
+    }, ini("Controller"));
+}
+
+void audio_device_row(std::vector<Row> &rows) {
+    int count = 0;
+    SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&count);
+    std::vector<std::string> labels{tr("Default")}, values{""};
+    const char *current = s.draft.audio_device;
+    int selected = !*current || !SDL_strcasecmp(current, "Default") ? 0 : -1;
+    for (int i = 0; ids && i < count; i++) {
+        const char *name = SDL_GetAudioDeviceName(ids[i]);
+        if (!name) continue;
+        values.emplace_back(name);
+        labels.emplace_back(name);
+        if (!strcmp(current, name)) selected = (int)values.size() - 1;
+    }
+    SDL_free(ids);
+    if (selected < 0) {
+        selected = (int)values.size();
+        values.emplace_back(current);
+        labels.push_back(std::string(current) + " (" + tr("not connected") + ")");
+    }
+    add_choice(rows, "audio.device", "Playback device", selected, labels, [values](int index) {
+        SDL_strlcpy(s.draft.audio_device, values[index].c_str(), sizeof s.draft.audio_device);
+    }, ini("Device"));
+}
+
+void forge_binding_rows(std::vector<Row> &rows) {
+    for (int bind = 0; bind < BINDS; bind++) {
+        int keys[BIND_KEYS];
+        if (!config_mod_keys(bind, keys)) continue;
+        char mod[96], player[96];
+        config_format_keys(keys, mod, sizeof mod);
+        for (int slot = 0; slot < BIND_KEYS; slot++) keys[slot] = config_player_bind(bind, slot);
+        config_format_keys(keys, player, sizeof player);
+        Row r;
+        r.id = std::string("forge.binding.") + forge_bind_name(bind);
+        r.title = forge_bind_name(bind);
+        r.value = fmt("%s (mod: %s)", player, mod);
+        r.warn = true;
+        rows.push_back(std::move(r));
+    }
+}
+
 void reset_section() {
     Config f = config_defaults(), &c = s.draft;
     switch (s.page) {
@@ -785,8 +992,29 @@ void reset_section() {
         c.vsync = f.vsync;
         c.shader_prewarm = f.shader_prewarm;
         c.loading_indicator = f.loading_indicator;
+        c.aniso = f.aniso;
+        c.hdr = f.hdr;
+        c.hdr_peak = f.hdr_peak;
+        c.hdr_game = f.hdr_game;
+        c.hdr_ui = f.hdr_ui;
+        c.hdr_tonemap = f.hdr_tonemap;
+        c.hdr_gamma = f.hdr_gamma;
+        c.hdr_exposure = f.hdr_exposure;
+        c.hdr_highlights = f.hdr_highlights;
+        c.hdr_shadows = f.hdr_shadows;
+        c.hdr_contrast = f.hdr_contrast;
+        c.hdr_saturation = f.hdr_saturation;
+        c.hdr_highlight_saturation = f.hdr_highlight_saturation;
+        c.hdr_flare = f.hdr_flare;
+        c.hdr_bloom = f.hdr_bloom;
+        c.hdr_scene = f.hdr_scene;
+        c.hdr_format = f.hdr_format;
+        c.hdr_analysis = f.hdr_analysis;
         c.draw_distance = f.draw_distance;
         c.smooth_gradients = f.smooth_gradients;
+        c.fix_kerning = f.fix_kerning;
+        c.fix_walk_cycle = f.fix_walk_cycle;
+        c.bold_text = f.bold_text;
         c.msaa = f.msaa;
         c.fxaa = f.fxaa;
         c.fxaa_mode = f.fxaa_mode;
@@ -794,6 +1022,8 @@ void reset_section() {
     case 1:
         c.volume = f.volume;
         c.mute_in_background = f.mute_in_background;
+        c.audio_output = f.audio_output;
+        SDL_strlcpy(c.audio_device, f.audio_device, sizeof c.audio_device);
         break;
     case 2:
         c.face_buttons = f.face_buttons;
@@ -804,6 +1034,13 @@ void reset_section() {
         c.menu_chord = f.menu_chord;
         c.mouse_sensitivity = f.mouse_sensitivity;
         SDL_strlcpy(c.chat_key, f.chat_key, sizeof c.chat_key);
+        SDL_strlcpy(c.pause_key, f.pause_key, sizeof c.pause_key);
+        SDL_strlcpy(c.forge_key, f.forge_key, sizeof c.forge_key);
+        SDL_strlcpy(c.controller, f.controller, sizeof c.controller);
+        c.stick_deadzone[0] = f.stick_deadzone[0];
+        c.stick_deadzone[1] = f.stick_deadzone[1];
+        c.title_back_exit = f.title_back_exit;
+        c.quest_hold_send = f.quest_hold_send;
         break;
     case 3:
         c.ldn_port = f.ldn_port;
@@ -814,6 +1051,20 @@ void reset_section() {
         c.share_urgent = f.share_urgent;
         c.share_deviant = f.share_deviant;
         c.lag_compensation = f.lag_compensation;
+        c.ldn_direct = f.ldn_direct;
+        c.discord = f.discord;
+        c.discord_hunter = f.discord_hunter;
+        c.ldn_ryu_serve = f.ldn_ryu_serve;
+        c.ldn_ryu_serve_port = f.ldn_ryu_serve_port;
+        c.ldn_room_serve = f.ldn_room_serve;
+        c.ldn_room_serve_port = f.ldn_room_serve_port;
+        c.ldn_room_host = f.ldn_room_host;
+        SDL_strlcpy(c.ldn_ryu_servers, f.ldn_ryu_servers, sizeof c.ldn_ryu_servers);
+        SDL_strlcpy(c.ldn_ryu_host, f.ldn_ryu_host, sizeof c.ldn_ryu_host);
+        SDL_strlcpy(c.ldn_ryu_pass, f.ldn_ryu_pass, sizeof c.ldn_ryu_pass);
+        SDL_strlcpy(c.ldn_room_server, f.ldn_room_server, sizeof c.ldn_room_server);
+        SDL_strlcpy(c.ldn_room_pass, f.ldn_room_pass, sizeof c.ldn_room_pass);
+        SDL_strlcpy(c.ldn_room_nick, f.ldn_room_nick, sizeof c.ldn_room_nick);
         c.ldn_friend_requests = f.ldn_friend_requests;
         c.ldn_friend_online_notices = f.ldn_friend_online_notices;
         c.ldn_friend_hub_notices = f.ldn_friend_hub_notices;
@@ -835,6 +1086,9 @@ void reset_section() {
             cheat_tab.draft[i] = 1;
         break;
     case APP_PAGE:
+        c.backups_on = f.backups_on;
+        c.save_backups = f.save_backups;
+        SDL_strlcpy(c.backup_location, f.backup_location, sizeof c.backup_location);
         c.language = f.language;
         c.menu_theme = f.menu_theme;
         c.menu_scale = f.menu_scale;
@@ -895,17 +1149,18 @@ void conflict_rows(std::vector<Row> &r) {
             continue;
         if (ia > ib)
             std::swap(ia, ib);
-        const char *first = mods.draft[ia].name, *second = mods.draft[ib].name;
-        std::string text = fmt("%s and %s both change %d file(s); %s is used", first, second, c.replaced, second);
-        std::string a = first, b = second;
+        std::string a = mods.draft[ia].name, b = mods.draft[ib].name;
+        std::string first = mod_title(a), second = mod_title(b);
+        std::string text = fmt("%s and %s both change %d file(s); %s is used", first.c_str(), second.c_str(), c.replaced,
+                               second.c_str());
         action(r, "mods.conflict." + std::to_string(k), text, []() {});
         {  // select it to choose which of the two is used: that one moves below the other
             Row &row = r.back();
             Row copy = row;
             copy.title = tr("Which mod is used?");
             row.menu = true;
-            row.activate = [copy, a, b]() {
-                choices(copy, {fmt("Use %s", a.c_str()), fmt("Use %s", b.c_str())}, 1, [a, b](int v) {
+            row.activate = [copy, a, b, first, second]() {
+                choices(copy, {fmt("Use %s", first.c_str()), fmt("Use %s", second.c_str())}, 1, [a, b](int v) {
                     int ia = mod_index(a), ib = mod_index(b), win = v ? ib : ia, lose = v ? ia : ib;
                     if (ia < 0 || ib < 0 || win > lose)
                         return;
@@ -966,7 +1221,7 @@ void mods_rows(std::vector<Row> &r) {
             }
         Row row;
         row.id = "mod." + name;
-        row.title = name;
+        row.title = mod_title(name);
         row.value = std::string(tr(on ? "On" : "Off")) + (clash ? " !" : "");
         row.cold = true;
         auto set_on = [name](bool v) {
@@ -1041,33 +1296,36 @@ void mods_rows(std::vector<Row> &r) {
 void antialiasing_rows(std::vector<Row> &r) {
     enum Method { Off, Fxaa, Msaa, MsaaFxaa, Fsr3, Fsr4, Dlss, Xess };
     Config &c = s.draft;
-    bool nr = c.dlss_nr && config_neural_gpu_supported();
-    bool fg = c.frame_generation == FG_FSR || (c.frame_generation == FG_DLSS && config_dlss_fg_supported());
+    bool nr = !c.hdr && c.dlss_nr && config_neural_gpu_supported();
+    bool fg = !c.hdr && (c.frame_generation == FG_FSR || (c.frame_generation == FG_DLSS && config_dlss_fg_supported()));
     bool allow_msaa = !nr && !fg;
     bool msaa = c.msaa > 1 && allow_msaa;
-    int current = c.fsr ? Fsr3 + c.fsr_upscaler : msaa ? (c.fxaa ? MsaaFxaa : Msaa) : c.fxaa ? Fxaa : Off;
+    bool temporal = !c.hdr && c.fsr;
+    int current = temporal ? Fsr3 + c.fsr_upscaler : msaa ? (c.fxaa ? MsaaFxaa : Msaa) : c.fxaa ? Fxaa : Off;
     std::vector<int> methods = {Off, Fxaa};
     std::vector<std::string> names = {tr("Off"), "FXAA"};
     if (allow_msaa) {
         methods.insert(methods.end(), {Msaa, MsaaFxaa});
         names.insert(names.end(), {"MSAA", tr("MSAA + FXAA")});
     }
-    methods.insert(methods.end(), {Fsr3, Fsr4});
-    names.insert(names.end(), {"FSR 3.1", "FSR 4"});
-    bool dlss = config_dlss_sr_supported();
-    if (dlss) {
-        methods.push_back(Dlss);
-        names.emplace_back("DLSS SR / DLAA");
+    bool dlss = !c.hdr && config_dlss_sr_supported();
+    if (!c.hdr) {
+        methods.insert(methods.end(), {Fsr3, Fsr4});
+        names.insert(names.end(), {"FSR 3.1", "FSR 4"});
+        if (dlss) {
+            methods.push_back(Dlss);
+            names.emplace_back("DLSS SR / DLAA");
+        }
+        methods.push_back(Xess);
+        names.emplace_back(tr("XeSS SR"));
     }
-    methods.push_back(Xess);
-    names.emplace_back(tr("XeSS SR"));
     auto choice = std::find(methods.begin(), methods.end(), current);
     int selected = choice != methods.end() ? (int)(choice - methods.begin()) : -1;
     add_choice(r, "aa.method", "Anti-aliasing / upscaling", selected, names, [methods](int v) {
         Config &c = s.draft;
         int method = methods[v];
-        c.fsr = method >= Fsr3;
-        if (c.fsr) {
+        if (!c.hdr) c.fsr = method >= Fsr3;
+        if (method >= Fsr3) {
             c.fsr_upscaler = method - Fsr3;
         } else {
             c.fxaa = method == Fxaa || method == MsaaFxaa;
@@ -1075,7 +1333,9 @@ void antialiasing_rows(std::vector<Row> &r) {
         }
     });
     r.back().help = tr("Choose anti-aliasing or temporal upscaling. MSAA is unavailable with neural rendering or frame generation.");
-    if (!dlss) {
+    if (c.hdr) {
+        r.back().help = tr("HDR pauses temporal upscaling, neural rendering and frame generation. Their settings are kept.");
+    } else if (!dlss) {
         r.back().help += std::string("\n") + tr("DLSS SR / DLAA is unavailable on this system.");
         if (current == Dlss) {
             r.back().value = tr("Unavailable");
@@ -1083,19 +1343,19 @@ void antialiasing_rows(std::vector<Row> &r) {
         }
     }
     const char *fallback = config_graphics_reason();
-    if (c.fsr && c.fsr_upscaler == FSR_UP_4 && fallback &&
+    if (temporal && c.fsr_upscaler == FSR_UP_4 && fallback &&
         !strcmp(config_graphics_status(false), "FSR 3.1")) {
         r.back().value = tr("FSR 4 (FSR 3.1 in use)");
         r.back().help = tr(fallback);
         r.back().warn = true;
     }
-    if (msaa && !c.fsr)
+    if (msaa && !temporal)
         add_choice(r, "msaa", "MSAA samples", c.msaa == 8 ? 2 : c.msaa == 4 ? 1 : 0,
                    {"2x", "4x", "8x"}, [](int v) { s.draft.msaa = 2 << v; }, ini("MSAA"));
-    if (c.fxaa && !c.fsr)
+    if (c.fxaa && !temporal)
         add_choice(r, "fxaamode", "FXAA mode", c.fxaa_mode, {tr("Original"), "3.11"},
                    [](int v) { s.draft.fxaa_mode = v; }, ini("FXAAMode"));
-    if (c.fsr && (dlss || current != Dlss)) {
+    if (temporal && (dlss || current != Dlss)) {
         if (c.fsr_upscaler == FSR_UP_DLSS)
             add_choice(r, "fsr.quality", "Upscaling quality", FSR_ULTRA_PERFORMANCE - c.fsr_quality,
                        {tr("Ultra performance"), tr("Performance"), tr("Balanced"), tr("Quality"), "DLAA"},
@@ -1303,6 +1563,10 @@ std::vector<Row> main_rows() {
         add_bool(r, "prewarm", "Shader prewarm", &c.shader_prewarm, ini("ShaderPrewarm"));
         add_bool(r, "loading", tr("Loading indicator"), &c.loading_indicator, ini("LoadingIndicator"));
         antialiasing_rows(r);
+        int af = c.aniso == 16 ? 4 : c.aniso == 8 ? 3 : c.aniso == 4 ? 2 : c.aniso == 2 ? 1 : 0;
+        add_choice(r, "aniso", "Anisotropic filtering", af, {tr("Off"), "2x", "4x", "8x", "16x"},
+                   [](int v) { s.draft.aniso = 1 << v; }, ini("AnisotropicFiltering"));
+        r.back().help = tr("Keeps textures sharp at slanted viewing angles in 3D.");
         const size_t fg_mode_row = r.size();
         bool dlss_fg = config_dlss_fg_supported();
         std::vector<std::string> fg_modes = {tr("Off"), "FSR"};
@@ -1315,7 +1579,12 @@ std::vector<Row> main_rows() {
             r.back().value = tr("Unavailable");
             r.back().warn = true;
         }
-        if (c.frame_generation) {
+        if (c.hdr) {
+            r.back().enabled = false;
+            r.back().warn = false;
+            r.back().value = tr("Off (HDR)");
+            r.back().help = tr("HDR pauses temporal upscaling, neural rendering and frame generation. Their settings are kept.");
+        } else if (c.frame_generation) {
             int status, max_multiplier, render_fps, display_fps;
             config_fg_status(&status, &max_multiplier, &render_fps, &display_fps);
             if (c.frame_generation == FG_DLSS && dlss_fg) {
@@ -1333,6 +1602,7 @@ std::vector<Row> main_rows() {
                 rates.enabled = false;
                 r.push_back(std::move(rates));
             }
+            if (status == FG_STATUS_HDR) r[fg_mode_row].value = tr("Off (HDR)");
             if (status == FG_STATUS_UNAVAILABLE && !unavailable_dlss_fg) {
                 r[fg_mode_row].warn = true;
                 r[fg_mode_row].help = tr("Frame generation unavailable. See log.txt.");
@@ -1353,7 +1623,11 @@ std::vector<Row> main_rows() {
         add_bool(r, "smooth", "Smooth gradients", &c.smooth_gradients, ini("SmoothGradients"));
         add_bool(r, "nr", "DLSS 5 Neural Rendering", &c.dlss_nr, ini("NeuralRendering"));
         const bool nr_supported = config_neural_gpu_supported();
-        if (!nr_supported) {
+        if (c.hdr) {
+            r.back().enabled = false;
+            r.back().value = tr("Off (HDR)");
+            r.back().help = tr("HDR pauses temporal upscaling, neural rendering and frame generation. Their settings are kept.");
+        } else if (!nr_supported) {
             r.back().enabled = false;
             r.back().value = tr("GPU unsupported");
             r.back().warn = true;
@@ -1361,7 +1635,7 @@ std::vector<Row> main_rows() {
             add_choice(r, "nr.preset", "NR model (restart game)", c.nr_preset - NR_PRESET_A,
                        {tr("Model A"), tr("Model B")}, [](int v) { s.draft.nr_preset = NR_PRESET_A + v; }, ini("NRPreset"));
         }
-        if (nr_supported && c.dlss_nr) {
+        if (!c.hdr && nr_supported && c.dlss_nr) {
             number(r, "nr.intensity", tr("NR intensity"), &c.nr_intensity, lo("NRIntensity"), hi("NRIntensity"), .05f, ini("NRIntensity"));
             add_choice(r, "nr.style", "NR style", c.nr_style, {tr("Standard"), tr("Natural"), tr("Cinematic")},
                 [](int v) { s.draft.nr_style = v; }, ini("NRStyle"));
@@ -1393,11 +1667,46 @@ std::vector<Row> main_rows() {
             active.help.clear(); active.warn=false;
             r.push_back(active);
         }
+        add_bool(r, "hdr", "HDR", &c.hdr, ini("HDR"));
+        r.back().help = tr("HDR pauses temporal upscaling, neural rendering and frame generation. Their settings are kept.");
+        if (c.hdr) {
+            add_choice(r, "hdr.format", "HDR output format", c.hdr_format, {tr("Auto"), "HDR10", "scRGB"},
+                       [](int v) { s.draft.hdr_format = v; }, ini("HDRFormat"));
+            add_choice(r, "hdr.tonemap", "Tone mapper", c.hdr_tonemap, {tr("Vanilla"), tr("Off"), "RenoDRT"},
+                       [](int v) { s.draft.hdr_tonemap = v; }, ini("ToneMapper"));
+            number(r, "hdr.peak", tr("Peak brightness (nits)"), &c.hdr_peak, lo("PeakBrightness"), hi("PeakBrightness"), 50.f,
+                   ini("PeakBrightness"));
+            number(r, "hdr.game", tr("Game brightness (nits)"), &c.hdr_game, lo("GameBrightness"), hi("GameBrightness"), 5.f,
+                   ini("GameBrightness"));
+            number(r, "hdr.ui", tr("UI brightness (nits)"), &c.hdr_ui, lo("UIBrightness"), hi("UIBrightness"), 5.f,
+                   ini("UIBrightness"));
+            add_choice(r, "hdr.gamma", "Gamma correction", c.hdr_gamma, {tr("Off"), "2.2", "BT.1886"},
+                       [](int v) { s.draft.hdr_gamma = v; }, ini("GammaCorrection"));
+            number(r, "hdr.exposure", tr("Exposure"), &c.hdr_exposure, lo("Exposure"), hi("Exposure"), .05f, ini("Exposure"));
+            number(r, "hdr.highlights", tr("Highlights"), &c.hdr_highlights, lo("Highlights"), hi("Highlights"), 1.f,
+                   ini("Highlights"));
+            number(r, "hdr.shadows", tr("Shadows"), &c.hdr_shadows, lo("Shadows"), hi("Shadows"), 1.f, ini("Shadows"));
+            number(r, "hdr.contrast", tr("Contrast"), &c.hdr_contrast, lo("Contrast"), hi("Contrast"), 1.f, ini("Contrast"));
+            number(r, "hdr.saturation", tr("Saturation"), &c.hdr_saturation, lo("Saturation"), hi("Saturation"), 1.f,
+                   ini("Saturation"));
+            number(r, "hdr.hlsat", tr("Highlight saturation"), &c.hdr_highlight_saturation, lo("HighlightSaturation"),
+                   hi("HighlightSaturation"), 1.f, ini("HighlightSaturation"));
+            number(r, "hdr.flare", tr("Flare"), &c.hdr_flare, lo("Flare"), hi("Flare"), 1.f, ini("Flare"));
+            number(r, "hdr.bloom", tr("Bloom"), &c.hdr_bloom, lo("Bloom"), hi("Bloom"), 1.f, ini("Bloom"));
+            add_bool(r, "hdr.scene", "Unclamped scene", &c.hdr_scene, ini("UnclampedScene"));
+            add_bool(r, "hdr.analysis", "HDR analysis", &c.hdr_analysis, ini("Analysis"));
+        }
+        add_bool(r, "text.kerning", "Fix kerning", &c.fix_kerning, ini("FixKerning"));
+        add_bool(r, "text.bold", "Bold text", &c.bold_text, ini("BoldText"));
+        add_bool(r, "walk.cycle", "Fix walking animation", &c.fix_walk_cycle, ini("FixWalkCycle"));
         break;
     }
     case 1:
         number(r, "volume", "Volume (%)", &c.volume, (int)lo("Volume"), (int)hi("Volume"), 1, ini("Volume"));
         add_bool(r, "mutebg", "Mute in background", &c.mute_in_background, ini("MuteInBackground"));
+        audio_device_row(r);
+        add_choice(r, "audio.output", "Audio output", c.audio_output, {tr("Stereo"), tr("5.1 surround")},
+                   [](int v) { s.draft.audio_output = v; }, ini("Output"));
         break;
     case 2:
         add_choice(r, "face", "Face buttons", c.face_buttons, {tr("Position"), tr("Label")},
@@ -1412,7 +1721,15 @@ std::vector<Row> main_rows() {
         add_choice(r, "combo", "Combo input window", c.combo_window, {tr("Lenient"), tr("Strict")},
                    [](int v) { c.combo_window = v; }, ini("ComboInputWindow"));
         number(r, "mouse", tr("Mouse sensitivity"), &c.mouse_sensitivity, lo("MouseSensitivity"), hi("MouseSensitivity"), .05f, ini("MouseSensitivity"));
-        chat_key_row(r);
+        controller_row(r);
+        number(r, "deadzone.left", "Left stick dead zone (%)", &c.stick_deadzone[0], 0, 90, 1, ini("LeftStickDeadzone"));
+        number(r, "deadzone.right", "Right stick dead zone (%)", &c.stick_deadzone[1], 0, 90, 1, ini("RightStickDeadzone"));
+        add_bool(r, "title.back", "Back at the title asks to quit", &c.title_back_exit, ini("TitleBackExit"));
+        add_bool(r, "reward.hold", "Hold A to send items to box", &c.quest_hold_send, ini("HoldASend"));
+        shortcut_row(r, "chat.key", "Chat key", ini("ChatKey"), "Press the key for chat (Esc: cancel)", c.chat_key, sizeof c.chat_key);
+        shortcut_row(r, "pause.key", "Pause/Suspend", ini("PauseKey"), "Press the key for Pause/Suspend (Esc: cancel)", c.pause_key, sizeof c.pause_key);
+        shortcut_row(r, "forge.key", "Forge menu", ini("ForgeMenuKey"), "Press the key for the Forge menu (Esc: cancel)", c.forge_key, sizeof c.forge_key);
+        forge_binding_rows(r);
         break;
     case 3:
         number(r, "port", "Host port (TCP / UDP)", &c.ldn_port, (int)lo("Port"), (int)hi("Port"), 1, ini("Port"));
@@ -1423,12 +1740,42 @@ std::vector<Row> main_rows() {
              ini("Server"));
         text(r, "key", "Matchmaking key", c.ldn_key, sizeof c.ldn_key, *c.ldn_key ? c.ldn_key : tr("Public"), ini("Key"));
         hub_check(r);
+        add_bool(r, "direct", "Direct connections", &c.ldn_direct, ini("Direct"));
         add_bool(r, "sync", "Sync small monsters", &c.sync_small_monsters, ini("SyncSmallMonsters"));
         add_bool(r, "lagcomp", tr("Lag compensation"), &c.lag_compensation, ini("LagCompensation"));
         add_bool(r, "urgent", tr("Share Urgent quest progress"), &c.share_urgent, ini("ShareUrgentCredit"));
         add_bool(r, "deviant", tr("Share Deviant quest progress"), &c.share_deviant, ini("ShareDeviantCredit"));
         add_bool(r, "village", "Village quests in Hub", &c.village_in_hub, ini("VillageQuestsInHub"));
         network_friends(r);
+        // (all of them take effect at the next start: config.c marks them restart)
+        header(r, "crossplay.header", tr("Emulator Crossplay"));
+        add_bool(r, "ryu.serve", "Host for Ryujinx players", &c.ldn_ryu_serve, ini("RyuServe"));
+        if (c.ldn_ryu_serve) {
+            number(r, "ryu.serve.port", "Ryujinx server port (TCP)", &c.ldn_ryu_serve_port, (int)lo("RyuServePort"), (int)hi("RyuServePort"), 1,
+                   ini("RyuServePort"));
+        }
+        add_bool(r, "room.serve", "Host for suyu / Eden / Citron players", &c.ldn_room_serve, ini("RoomServe"));
+        if (c.ldn_room_serve) {
+            number(r, "room.serve.port", "Room port (UDP)", &c.ldn_room_serve_port, (int)lo("RoomServePort"), (int)hi("RoomServePort"), 1,
+                   ini("RoomServePort"));
+        }
+        text(r, "room.pass", "Room password", c.ldn_room_pass, sizeof c.ldn_room_pass,
+             *c.ldn_room_pass ? std::string(strlen(c.ldn_room_pass), '*') : std::string(tr("None")), ini("RoomPassword"));
+        text(r, "ryu.pass", "Ryujinx passphrase", c.ldn_ryu_pass, sizeof c.ldn_ryu_pass,
+             *c.ldn_ryu_pass ? c.ldn_ryu_pass : tr("Public"), ini("RyuPassphrase"));
+        text(r, "ryu.servers", "Ryujinx servers to search", c.ldn_ryu_servers, sizeof c.ldn_ryu_servers,
+             *c.ldn_ryu_servers ? c.ldn_ryu_servers : tr("None"), ini("RyuServers"));
+        text(r, "ryu.host", "Ryujinx server for your hubs", c.ldn_ryu_host, sizeof c.ldn_ryu_host,
+             *c.ldn_ryu_host ? std::string(c.ldn_ryu_host) : std::string(tr(c.ldn_ryu_serve ? "This PC" : "None")),
+             ini("RyuHost"));
+        text(r, "room.server", "Room server", c.ldn_room_server, sizeof c.ldn_room_server,
+             *c.ldn_room_server ? c.ldn_room_server : tr("None"), ini("RoomServer"));
+        add_bool(r, "room.host", "Host hubs in the room", &c.ldn_room_host, ini("RoomHost"));
+        text(r, "room.name", "Name in the room", c.ldn_room_nick, sizeof c.ldn_room_nick,
+             *c.ldn_room_nick ? c.ldn_room_nick : tr("MHGU Player"), ini("RoomName"));
+        header(r, "discord.header", "Discord");
+        add_bool(r, "discord", "Discord Rich Presence", &c.discord, ini("DiscordRichPresence"));
+        add_bool(r, "discord.hunter", "Show hunter name and rank", &c.discord_hunter, ini("DiscordShowHunter"));
         break;
     case 4: {
         const char *per_quest =
@@ -1543,6 +1890,13 @@ std::vector<Row> main_rows() {
             });
         action(r, "restart", tr("Restart"), []() { push(View::Restart, "dialog.cancel"); });
         action(r, "exit", tr("Exit game"), []() { push(View::Exit, "dialog.cancel"); });
+        if (!changelog().empty())
+            action(r, "updates.notes", fmt("What's new in %s", MHGU_VERSION), []() { push(View::Changelog, "notes.back"); });
+        header(r, "backups.header", tr("Save backups"));
+        add_bool(r, "backups.enable", "Save backups", &c.backups_on, ini("Backups"));
+        number(r, "backups.keep", "Backups to keep", &c.save_backups, 1, 100, 1, ini("BackupsKept"));
+        text(r, "backups.location", tr("Backup folder"), c.backup_location, sizeof c.backup_location,
+             *c.backup_location ? c.backup_location : tr("Default"), ini("BackupLocation"));
         break;
     }
     action(r, "save", tr("Save"), []() { s.command = Command::Save; }, dirty());
@@ -1613,19 +1967,32 @@ std::vector<Row> rows_for_view(bool *open) {
     } else if (s.view == View::Conflicts) {
         conflict_rows(r);
         action(r, "conflicts.back", tr("Back"), []() { pop(); });
+    } else if (s.view == View::PadPick) {
+        char picked[sizeof controller_choice];
+        SDL_LockSpinlock(&controller_lock);
+        SDL_strlcpy(picked, controller_choice, sizeof picked);
+        controller_choice[0] = 0;
+        SDL_UnlockSpinlock(&controller_lock);
+        if (*picked) {
+            SDL_strlcpy(s.draft.controller, picked, sizeof s.draft.controller);
+            pop();
+        }
+        action(r, "padpick.cancel", tr("Cancel"), []() { pop(); });
+    } else if (s.view == View::Changelog) {
+        action(r, "notes.back", tr("Back"), []() { pop(); });
     } else if (s.view == View::KeyCapture) {
         int key = captured_key.exchange(-1);
         const char *name = key > 0 ? SDL_GetScancodeName((SDL_Scancode)key) : "";
         if (key == SDL_SCANCODE_ESCAPE)
             pop();
-        else if (key > 0 && *name && strlen(name) < sizeof s.draft.chat_key && !strpbrk(name, ";#")) {
-            SDL_strlcpy(s.draft.chat_key, name, sizeof s.draft.chat_key);
+        else if (key > 0 && *name && strlen(name) < capture_size && !strpbrk(name, ";#")) {
+            SDL_strlcpy(capture_field, name, capture_size);
             pop();
         } else if (key > 0)
-            s.error = tr("That key can't be used for chat.");
+            s.error = tr("That key cannot be used.");
         if (s.view == View::KeyCapture) {
             action(r, "capture.none", tr("None"), []() {
-                s.draft.chat_key[0] = 0;
+                capture_field[0] = 0;
                 pop();
             });
             action(r, "capture.cancel", tr("Cancel"), []() { pop(); });
@@ -2093,6 +2460,7 @@ void settings_panel(bool *open) {
         is_dirty = false;
         is_confirming = false;
         is_capturing = false;
+        capture_controller = false;
         return;
     }
     if (!s.editing) {
@@ -2322,7 +2690,9 @@ void settings_panel(bool *open) {
                                                             : s.view == View::Reset   ? "Reset this tab?"
                                                             : s.view == View::Move    ? "Move menu"
                                                             : s.view == View::Conflicts ? "Mod conflicts"
-                                                            : s.view == View::KeyCapture ? "Press the key for chat (Esc: cancel)"
+                                                            : s.view == View::KeyCapture ? capture_title
+                                                            : s.view == View::PadPick ? "Press a button on the controller"
+                                                            : s.view == View::Changelog ? "Release notes"
                                                                                       : "Unsaved changes");
         ImGui::TextWrapped("%s", title);
     }
@@ -2402,6 +2772,7 @@ void settings_panel(bool *open) {
             ImGui::TextWrapped("%s", text.c_str());
         }
     }
+    if (s.view == View::Changelog) changelog_box(ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
     auto rows = rows_for_view(open);
     std::vector<Row> options;  // (a dropdown open: the controller moves in it)
     if (s.dropdown.open)
@@ -2505,6 +2876,16 @@ void settings_panel(bool *open) {
     is_dirty = *open && (dirty() || pending_text());
     is_confirming = *open && confirmation();
     is_capturing = *open && s.view == View::KeyCapture;
+    capture_controller = *open && s.view == View::PadPick;
     if (!*open)
         s.editing = false;
+}
+
+bool settings_panel_controller_capture(void) { return capture_controller.load(); }
+
+void settings_panel_controller(const char *value) {
+    if (!capture_controller.load()) return;
+    SDL_LockSpinlock(&controller_lock);
+    SDL_strlcpy(controller_choice, value, sizeof controller_choice);
+    SDL_UnlockSpinlock(&controller_lock);
 }

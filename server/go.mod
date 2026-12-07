@@ -1,3 +1,3 @@
-module github.com/dzxrly/MHGURecomp-Enhanced/server
+module github.com/morerokk/MHGURecomp/server
 
 go 1.22
