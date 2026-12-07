@@ -95,7 +95,7 @@ The default build compiles a minimal pinned FFmpeg 9.0.2 with MP4/MOV demuxing, 
 
 `VERSION` contains the enhanced-edition semantic version, starting at `0.1.0`. `UPSTREAM_VERSION` identifies the stable MHGURecomp release corresponding to the selective integration. When a maintenance release includes validated upstream changes and the review covers a newer stable release, use that upstream release number. Record the actual adopted commits and deferred changes in the release notes. The prepared game library has its own compatibility check.
 
-The current development build uses Enhanced version `0.3.10` and integrates upstream stable `0.21.7` plus eight later commits through `fc6f465`. The game library is regenerated from the upstream recompiler inputs at that revision. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for skipped and deferred changes.
+The current development build uses Enhanced version `0.4.0` and integrates upstream stable `0.21.7` plus eight later commits through `fc6f465`. The game library is regenerated from the upstream recompiler inputs at that revision. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for skipped and deferred changes.
 
 | Item | Format | Example |
 | --- | --- | --- |
