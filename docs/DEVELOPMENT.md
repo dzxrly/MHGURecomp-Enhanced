@@ -138,7 +138,7 @@ The loader checks the complete executable Build IDs and selected base-resource f
 
 The prepared game library supplies compiled ARM functions. Unsupported or mod-added executable code uses the interpreter. Kernel, IPC, service, audio and filesystem implementations provide the platform services the game expects. The NVN backend translates shaders and rendering state to Vulkan on one instance/device.
 
-> A subsdk is an additional executable module provided by a mod as `exefs/subsdk0` through `exefs/subsdk9`.
+Mods can supply additional executable modules (subsdks) as `exefs/subsdk0` through `exefs/subsdk9`.
 
 Executable patches, subsdk modules, RomFS replacement, merged ARC resources and Forge plugins are supported. The runtime loads Forge plugins itself and skips Forge's duplicate subsdk loader. Input and graphics hooks must be evaluated against the supported game layout, not merely a matching file name.
 
@@ -212,7 +212,7 @@ NR receives an opaque SDR scene, depth and motion, and runs before the HUD. Deta
 
 Effect layers use the residual-transfer approach documented by [DLSSNR-Cost-Scaler](https://github.com/xenmods/DLSSNR-Cost-Scaler/blob/main/shaders.hlsl).
 
-> In the following formula, $B$ is the opaque SDR input, $N$ is one NR result, $O$ is the final scene and $L$ is an integer effect-strength level from 1 to 5. The residual gain $G=1+0.25(L-1)$ ranges from 1 to 2 in steps of 0.25. The minimum and maximum apply per channel, limiting the output to 0–1.
+In the following formula, $B$ is the opaque SDR input, $N$ is one NR result, $O$ is the final scene and $L$ is an integer effect-strength level from 1 to 5. The residual gain $G=1+0.25(L-1)$ ranges from 1 to 2 in steps of 0.25. The minimum and maximum apply per channel, limiting the output to 0–1.
 
 $$
 O = \min(1, \max(0, B + G(N-B))).
@@ -256,9 +256,7 @@ The Forge loader supports 1.x plugins and the 2.0 file, draw callback and textur
 
 Enable engine modules in `engine_modules/enabled.txt` using one module folder name per line. On Windows, the binary is `engine_modules/<name>/<name>.dll`. See the [example](../extras/example-engine-module) and [host interface](../runtime/engine_module_api.h). The host checks the interface version before loading and calls the shutdown handler after GPU work drains.
 
-> JIT is just-in-time compilation of interpreted guest instructions.
-
-The experimental x64 JIT is off by default. Enable `[Application] JIT` in Misc and restart. `MHGU_JIT=0` keeps interpreted execution for troubleshooting. Mod branches targeting a relocated subsdk keep their original bytes visible to Forge plugins while executing at the relocated destination. Save commits wait for files still open for writing by other guest threads.
+The experimental x64 just-in-time (JIT) compiler for interpreted guest instructions is off by default. Enable `[Application] JIT` in Misc and restart. `MHGU_JIT=0` keeps interpreted execution for troubleshooting. Mod branches targeting a relocated subsdk keep their original bytes visible to Forge plugins while executing at the relocated destination. Save commits wait for files still open for writing by other guest threads.
 
 `SaveLocation` points to the folder containing `save_0` and applies on restart. `MHGU_SAVE_DIR` takes precedence when set.
 
