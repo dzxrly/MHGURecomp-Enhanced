@@ -120,6 +120,7 @@ def files(build, platform):
         "docs/README.zh-TW.md",
         "docs/screenshots/dlss5.webp",
         "docs/DEVELOPMENT.md",
+        "docs/UPSTREAM_SYNC.md",
         "third_party/ngx/README.md",
         "third_party/ngx/LICENSE.txt",
         "third_party/xess/LICENSE.txt",
@@ -251,6 +252,7 @@ def main():
                 zipfile.ZipInfo(f"{top}/{note}", time.localtime(now)[:6]),
                 DATA_NOTE,
                 zipfile.ZIP_DEFLATED,
+                compresslevel=9,
             )
             z.writestr(f"{top}/release-info.json", metadata, zipfile.ZIP_DEFLATED)
             for rel, p, _ in entries:

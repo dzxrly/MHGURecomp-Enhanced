@@ -60,6 +60,7 @@ void cheats_make_dir(void);  // creates an empty cheats/ (standalone: shows play
 void cheats_init(void);      // loads them and runs them once: before the game starts
 void cheats_frame(void);     // runs them for a frame the game presented (the window loop, each pass)
 
+void hubak_init(void);  // Autokick Cheaters in the native Create Hub window (runtime/hle/hubak.c)
 void rewardbox_init(void);  // the quest rewards screen: sending the rewards to the item box faster (runtime/hle/rewardbox.c)
 
 void emjump_init(void);  // Plesioth's hop out of the water on the 30 fps arc (runtime/hle/emjump.c)

@@ -250,6 +250,13 @@ static uint32_t fg_queue(VkDeviceQueueCreateInfo *queues, uint32_t *queue_count,
     return UINT32_MAX;
 }
 
+// CompatibilityMode selects the fallbacks for optional Vulkan features on drivers that lose the device.
+// Each MHGU_VK_* switch below overrides the setting independently. These choices take effect at startup.
+static bool vk_compat(const char *env) {
+    const char *e = getenv(env);
+    return e && *e ? atoi(e) != 0 : g_config.compat_mode != 0;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -258,7 +265,13 @@ static void create_device(void) {
     const char *ext[48];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    bool no_astc = vk_compat("MHGU_VK_NO_ASTC"), no_border = vk_compat("MHGU_VK_NO_CUSTOM_BORDER");
+    bool robust2 = false, robust_buffers = false, robust_images = false;
+#ifdef VK_EXT_robustness2
+    robust2 = vk_compat("MHGU_VK_ROBUST2") && has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    VkPhysicalDeviceRobustness2FeaturesEXT r2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+#endif
+    g_vk.custom_border = !no_border && has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
@@ -291,6 +304,9 @@ static void create_device(void) {
     if (g_vk.bias_sync) LOG("[vk] depth-only passes: barrier on program or polygon offset changes (RADV)\n");
     bool fsr4 = g_vk.props.vendorID == 0x1002 && g_vk.props.apiVersion >= VK_API_VERSION_1_3 &&
                 vk_fsr4_device_exts(ep, ne, ext, &n_ext);
+#ifdef VK_EXT_robustness2
+    if (robust2) ext[n_ext++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+#endif
     bool ngx = vk_ngx_device_exts(ep, ne, ext, &n_ext, sizeof ext / sizeof *ext);
     bool xess = vk_xess_device_exts(ep, ne, ext, &n_ext, sizeof ext / sizeof *ext);
     free(ep);
@@ -303,8 +319,19 @@ static void create_device(void) {
                                                  .pNext = g_vk.custom_border ? (void *)&cbc_have : g_vk.divisor ? (void *)&div_have : NULL};
     VkPhysicalDeviceVulkan11Features f11_have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12_have};
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11_have};
+#ifdef VK_EXT_robustness2
+    if (robust2) {
+        r2.pNext = have.pNext;
+        have.pNext = &r2;
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
-    if (!f12_have.timelineSemaphore) FATAL("the GPU driver has no timeline semaphores (Vulkan 1.2 required)\n");
+    g_vk.fences = vk_compat("MHGU_VK_FENCES") || !f12_have.timelineSemaphore;
+    if (!f12_have.timelineSemaphore) {
+        if (fsr_fg_loaded || sl_loaded) LOG("[vk] GPU has no timeline semaphores: using native presentation\n");
+        fsr_fg_loaded = false;
+        sl_loaded = false;
+    }
     g_vk.divisor = g_vk.divisor && div_have.vertexAttributeInstanceRateDivisor;
     g_vk.custom_border = g_vk.custom_border && cbc_have.customBorderColors && cbc_have.customBorderColorWithoutFormat;
 
@@ -314,7 +341,8 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, .customBorderColors = VK_TRUE,
         .customBorderColorWithoutFormat = VK_TRUE, .pNext = g_vk.divisor ? &div : NULL};
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                                            .timelineSemaphore = VK_TRUE, .shaderInt8 = f12_have.shaderInt8,
+                                            .timelineSemaphore = !g_vk.fences,
+                                            .shaderInt8 = f12_have.shaderInt8,
                                             .samplerMirrorClampToEdge = f12_have.samplerMirrorClampToEdge,
                                             .uniformAndStorageBuffer8BitAccess = f12_have.uniformAndStorageBuffer8BitAccess,
                                             .storageBuffer8BitAccess = f12_have.storageBuffer8BitAccess,
@@ -331,8 +359,9 @@ static void create_device(void) {
     b->samplerAnisotropy = h->samplerAnisotropy;
     g_vk.max_aniso = h->samplerAnisotropy ? fmaxf(1, g_vk.props.limits.maxSamplerAnisotropy) : 1;
     b->textureCompressionBC = h->textureCompressionBC;
-    b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;
-    b->shaderInt64 = h->shaderInt64;
+    b->textureCompressionASTC_LDR = g_vk.astc = h->textureCompressionASTC_LDR && !no_astc;
+    maxwell_no_int64 = vk_compat("MHGU_VK_NO_INT64") || !h->shaderInt64;
+    b->shaderInt64 = !maxwell_no_int64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
     g_vk.depth_clamp = h->depthClamp;
@@ -348,11 +377,12 @@ static void create_device(void) {
     {  // Enable supported preparation features for later in-game backend changes.
         b->shaderStorageImageWriteWithoutFormat = g_vk.fsr_storage_wo_format = h->shaderStorageImageWriteWithoutFormat;
         b->shaderStorageImageReadWithoutFormat = h->shaderStorageImageReadWithoutFormat;
-        f12.shaderFloat16 = b->shaderInt16 = g_vk.fsr_fp16 = f12_have.shaderFloat16 && h->shaderInt16;  // (both, or neither)
+        const char *fp16 = getenv("MHGU_FSR_FP16");
+        g_vk.fsr_fp16 = f12_have.shaderFloat16 && h->shaderInt16 && !(fp16 && *fp16 && !atoi(fp16));
+        f12.shaderFloat16 = b->shaderInt16 = g_vk.fsr_fp16;  // FSR 3.1 uses its FP32 shaders when disabled.
     }
     if (fsr4) vk_fsr4_device_features(&f11, &f12, b);  // FSR 4: cooperative matrix, float8... (only when asked for)
     if (ngx) f12.bufferDeviceAddress = f12_have.bufferDeviceAddress;
-    if (!h->shaderInt64) LOG("[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
     static const float priorities[3] = {1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qi[3] = {{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                      .queueCount = 1, .pQueuePriorities = priorities}};
@@ -372,11 +402,24 @@ static void create_device(void) {
             LOG("[fsr-fg] no separate present and image-acquire queues\n");
         }
     }
+    // Frame generation providers may use their own timelines even if we use fences for game submissions.
+    f12.timelineSemaphore |= fsr_fg_loaded || sl_loaded;
 #ifdef VK_EXT_depth_bias_control
     VkPhysicalDeviceDepthBiasControlFeaturesEXT bias = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT, .depthBiasControl = VK_TRUE,
         .leastRepresentableValueForceUnormRepresentation = VK_TRUE, .pNext = f.pNext};
     if (bias_ctl) f.pNext = &bias;
+#endif
+#ifdef VK_EXT_robustness2
+    if (robust2) {
+        robust_buffers = r2.robustBufferAccess2 = r2.robustBufferAccess2 && b->robustBufferAccess;
+        robust_images = r2.robustImageAccess2;
+        r2.nullDescriptor = VK_FALSE;
+        if (robust_buffers || robust_images) {
+            r2.pNext = f.pNext;
+            f.pNext = &r2;
+        }
+    }
 #endif
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = qcount,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
@@ -427,7 +470,11 @@ static void create_device(void) {
         fg_max_frames = 1;
     }
     LOG("[vk] features: divisor %d, custom border %d, BC %d, ASTC %d, exclusive full screen off %d\n", g_vk.divisor,
-        g_vk.custom_border, h->textureCompressionBC, h->textureCompressionASTC_LDR, no_exclusive);
+        g_vk.custom_border, h->textureCompressionBC, g_vk.astc, no_exclusive);
+    if (g_config.compat_mode || no_astc || no_border || g_vk.fences || robust2 || maxwell_no_int64)
+        LOG("[vk] compatibility: %s, %s, robust buffers/images %d/%d\n",
+            g_vk.fences ? "fences for submissions" : "timeline semaphores for submissions",
+            maxwell_no_int64 ? "32-bit game shaders" : "64-bit game shader integers enabled", robust_buffers, robust_images);
 
     // MSAA (settings): as many samples as asked for that colour and depth attachments both support and shaders can
     // read from depth (its resolve is a shader: exec.c vk_ms_resolve)
@@ -445,10 +492,12 @@ static void create_device(void) {
                                  .vulkanApiVersion = VK_API_VERSION_1_2};
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
 
-    VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                                    .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
-    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
-    VK_CHECK(vkCreateSemaphore(g_vk.dev, &si, NULL, &g_vk.timeline));
+    if (!g_vk.fences) {
+        VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
+        VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+        VK_CHECK(vkCreateSemaphore(g_vk.dev, &si, NULL, &g_vk.timeline));
+    }
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));

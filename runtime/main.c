@@ -76,6 +76,8 @@ static void boot(const char *root) {
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
     chat_init();
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
+    autojoin_init();
+    hubak_init();
     rewardbox_init();
     itembar_init();
     hatestep_init();

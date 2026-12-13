@@ -88,15 +88,19 @@ class SettingsLocaleTest(unittest.TestCase):
             f"Untranslated UI labels: {sorted(visible - set(keys) - unchanged)}",
         )
 
-        # notices on screen (runtime/net/ldn.c: UI_TEXT("..."))
-        notices = literals(
-            " ".join(
-                re.findall(
-                    r"UI_TEXT\((" + LITERAL + r")\)",
-                    (ROOT / "runtime/net/ldn.c").read_text(encoding="utf-8"),
-                )
-            )
+        notice_sources = (
+            "runtime/net/ldn.c",
+            "runtime/hle/autojoin.c",
+            "runtime/hle/hubak.c",
         )
+        notices = [
+            ast.literal_eval(node_or_string=value)
+            for path in notice_sources
+            for value in re.findall(
+                pattern=r"UI_TEXT\((" + LITERAL + r")\)",
+                string=(ROOT / path).read_text(encoding="utf-8"),
+            )
+        ]
         self.assertTrue(notices)
         self.assertFalse(
             set(notices) - set(keys),

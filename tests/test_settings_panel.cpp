@@ -41,6 +41,9 @@ extern "C" void ldn_friend_request_answer(const char *, bool) {}
 extern "C" int ldn_hub_hunters(LdnHunter *, int) { return 0; }
 extern "C" int ldn_friends(LdnFriend *, int, int *) { return 0; }
 extern "C" void ldn_friend_remove(const char *) {}
+extern "C" int ldn_invite_state(char *, size_t) { return LDN_INVITE_NONE; }
+extern "C" bool ldn_can_invite(void) { return false; }
+extern "C" const char *ldn_friend_invite(const char *) { return nullptr; }
 // (cheats.c: two cheats, a master code and one that can be turned off)
 static bool cheat_on[2] = {true, true};
 extern "C" int cheats_count(void) { return 2; }

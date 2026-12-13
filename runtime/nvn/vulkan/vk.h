@@ -34,7 +34,8 @@ typedef struct {
     VmaAllocator vma;
     VkPhysicalDeviceProperties props;
     VkPipelineCache pcache;
-    VkSemaphore timeline;      // value = last completed submission number
+    VkSemaphore timeline;      // value = last completed submission number (when using timeline submissions)
+    bool fences;               // use a fence per submission instead of signalling the timeline
 #ifdef VK_EXT_depth_bias_control
     PFN_vkCmdSetDepthBias2EXT set_depth_bias2;
 #else
@@ -44,6 +45,7 @@ typedef struct {
     bool bias_sync;            // RADV depth-only program and polygon-offset barriers
     float max_aniso;           // 1 when samplerAnisotropy is unavailable
     bool divisor, demote, custom_border, depth_clamp, stencil_export, sample_shading;
+    bool astc;                 // textureCompressionASTC_LDR enabled, otherwise textures.c decodes ASTC
     volatile uint32_t msaa;    // samples for the 3D scene's passes (settings MSAA, as far as the GPU allows): 1 = off
     uint32_t msaa_counts;      // the sample counts MSAA can use (bits 2, 4, 8)
     bool fsr_fp16, fsr_storage_wo_format;  // FSR (fsr.c): shaderFloat16 / shaderStorageImageWriteWithoutFormat enabled

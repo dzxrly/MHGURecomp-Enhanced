@@ -95,7 +95,7 @@ The default build compiles a minimal pinned FFmpeg 9.0.2 with MP4/MOV demuxing, 
 
 `VERSION` contains the enhanced-edition semantic version, starting at `0.1.0`. `UPSTREAM_VERSION` identifies the stable MHGURecomp release corresponding to the selective integration. When a maintenance release includes validated upstream changes and the review covers a newer stable release, use that upstream release number. Record the actual adopted commits and deferred changes in the release notes. The prepared game library has its own compatibility check.
 
-The current development build uses Enhanced version `0.4.0` and integrates upstream stable `0.21.7` plus eight later commits through `fc6f465`. The game library is regenerated from the upstream recompiler inputs at that revision. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for skipped and deferred changes.
+Enhanced `0.5.0` integrates upstream stable `0.22.2` (`7f9fcd6`) and five subsequent fixes through `a08fbae` for ARM NEON instructions, Mod hook capacity, keyboard state reads and video decoding. The recompiler and host use the same NEON helpers. The default Windows game-library ID at this revision is `8309cf71012bd328`. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for the adopted commits and deferred changes.
 
 | Item | Format | Example |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ Commit the prepared source, create the numeric version tag at that commit and pu
 ./tools/release.ps1 -Publish -NotesFile '.agents/release/notes.md'
 ```
 
-Without `-Publish`, it shows the resolved title and archive. Publication requires a clean worktree and a version tag at HEAD. It uploads a draft, checks the uploaded ZIP's size and GitHub SHA-256 against the prepared checksum, then publishes it as Latest with the exact numeric title. It uses the repository selected by `origin` and the user's authenticated GitHub CLI.
+Without `-Publish`, it shows the resolved title and archive. Publication requires a clean worktree and a version tag at HEAD. It uploads a draft, checks the uploaded ZIP and checksum file against their local sizes and SHA-256 digests, then publishes it as Latest with the exact numeric title. It uses the repository selected by `origin` and the user's authenticated GitHub CLI.
 
 The updater queries this repository and compares enhanced-edition tags. It preserves game data, saves, configuration and other mods; the bundled Auto prompt `romfs/` and DLSS runtime paths are release-owned. Files it replaces are backed up under `update/backup/`. Installing a release must not write to `%APPDATA%` saves.
 
@@ -172,6 +172,8 @@ See `GRAPHICS_RUNTIME_GROUPS` in [the packer](../tools/dist.py) for the exact fi
 `FrameGeneration` and `DLSSGeneratedFrames` take effect after restarting. The latter counts generated frames per real frame, so a value of 1 selects 2×. The `FPS` setting limits real game frames before interpolation. The renderer uses one swapchain backend at a time and pauses generation without a valid scene or when the scene and swapchain sizes differ. NVIDIA's Vulkan integration uses immediate presentation and exposes fixed multipliers up to the reported device limit. This Streamline version exposes Dynamic Multi Frame Generation through Direct3D 12. The new SDK integrations in this project use Windows Vulkan runtimes.
 
 ### FSR
+
+Set `MHGU_FSR_FP16=0` to use 32-bit floating-point shaders for FSR 3.1. The quest-reward screen displays the snapshot copied by the game. For drivers that lose the Vulkan device, enable `[Graphics] CompatibilityMode` and restart. It selects fence-based submissions, software ASTC decoding, standard border colors and 32-bit arithmetic in translated shaders. The renderer also selects 32-bit arithmetic on devices without 64-bit integer support.
 
 FSR 3.1 uses the vendored FidelityFX Vulkan implementation, runtime-compiled shader permutations and the common scene/depth/motion inputs. Object velocities, reactive masks and animated-surface handling reduce history errors. FSR 4 uses a compatible AMD driver provider when enabled by the build; failure selects FSR 3.1 and the menu reports the actual backend. AMD driver binaries are not distributed.
 
@@ -225,6 +227,8 @@ The same API-domain residual extrapolation is used by [Overglaze's composition s
 Higher residual gains can make contours more pronounced. Level 1 uses the neural output directly.
 
 ## Native input
+
+`[Controls] StickCameraSmoothing` controls how the hunt camera eases after a stick turn. The native relative mouse path keeps its own camera response.
 
 On Windows, startup offers Controller or Keyboard/Mouse before creating the game window. Start saves `InputMode` and the inverse of the "Don't ask again" checkbox as `[Controls] AskInputOnStartup`; Cancel does not start the game. Automated control/hidden runs skip this chooser. `InputMode = Keyboard_Mouse_Input` activates the native hooks. The local character's actual equipment selects Ranged for Light Bowgun, Heavy Bowgun and Bow, and Melee for other Hunter weapons/Prowler. Changing equipment releases held inputs and queued wheel steps. Controllers remain available.
 
@@ -312,7 +316,11 @@ The optional server provides discovery and relay for compatible clients. LAN pla
 
 Link protocol 4 interoperates with upstream protocol 3 and 4 clients. Session codes and mutual friends use a protocol 4 hub server. Find session codes, friend requests and the friends list on the Network page. The friend identity and list live alongside `save_0`. Enhanced's older protocol 2 clients can keep using a separate server pool with one another.
 
+Set your status to Do not disturb to suppress friend notices and hide your joinable hub, or Appear offline to hide your presence. Friends can invite one another to a hub. Joining by code starts the in-game join from town, or waits until the hunter returns from a quest. A host can enable the experimental `AutokickCheaters` check in Network settings or when creating a hub. The host checks incompatible weapon classes, hunting styles and moves. Damage variation alone never triggers a kick.
+
 Compatible hub clients try UDP hole punching to establish a direct peer connection and keep hub relay available when a direct route fails. Emulator Crossplay can join Ryujinx LDN sessions and ENet rooms used by the yuzu/suyu family. Configure the endpoints under `[Multiplayer]` with `RyuServers`, `RyuHost` or `RoomServer`, and restart after changing them. See the [server documentation](../server/README.md) for hosting and protocol details.
+
+To host for Ryujinx, enable `RyuServe` and make the configured `RyuServePort` (default 30456) reachable over TCP and UDP. On Windows, set `ldn_server` in `%APPDATA%\Ryujinx\Config.json` to the host address and port, then search for the hub in-game. See the upstream FAQ in [English](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.md), [Simplified Chinese](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.zh-CN.md), [Spanish](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.es.md) or [Korean](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.ko.md).
 
 `DiscordRichPresence` publishes current activity through the Discord desktop app. `DiscordShowHunter` controls whether the activity includes the hunter's name and rank. Both settings are in `[Multiplayer]`.
 

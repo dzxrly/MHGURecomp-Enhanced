@@ -124,6 +124,7 @@
     .bonus_content = 1, \
     /* [Audio] */ \
     .fix_walk_cycle = 1, \
+    .stick_camera_smoothing = 1, \
     .stick_deadzone = {39, 39}, \
     .controller = "Auto", \
     .pause_key = "Pause", \
@@ -160,6 +161,9 @@ static const char DEFAULT_INI[] =
     "; MHGU Recomp settings. Delete this file to reset to default settings, the file is regenerated.\n"
     "\n"
     "[Graphics]\n"
+    "; Disable optional graphics features to work around driver instability. Requires a restart.\n"
+    "CompatibilityMode = Off\n"
+    "\n"
     "; UI lettering and village walking animation fixes.\n"
     "FixKerning = On\n"
     "FixWalkCycle = On\n"
@@ -335,6 +339,8 @@ static const char DEFAULT_INI[] =
     "; Stick dead zones (percent), controller choice and host shortcuts.\n"
     "LeftStickDeadzone = 39\n"
     "RightStickDeadzone = 39\n"
+    "; Keep the game's right-stick camera smoothing. Off makes the stick respond immediately.\n"
+    "StickCameraSmoothing = On\n"
     "Controller = Auto\n"
     "PauseKey = Pause\n"
     "ForgeMenuKey = Insert\n"
@@ -499,6 +505,8 @@ static const char DEFAULT_INI[] =
     "; Use the attacking hunter's hit result when both clients enable this.\n"
     "; Emulator players need the Lag Compensation Forge plugin.\n"
     "LagCompensation = On\n"
+    "; Experimental: while hosting, kick players using weapon types, styles or moves this game lacks.\n"
+    "AutokickCheaters = Off\n"
     "; Count an unlocked Urgent quest cleared as a guest in your own save.\n"
     "ShareUrgentCredit = On\n"
     "; Count an unlocked Deviant quest cleared as a guest in your own save.\n"
@@ -507,6 +515,8 @@ static const char DEFAULT_INI[] =
     "FriendRequests = On\n"
     "FriendOnlineNotices = Off\n"
     "FriendHubNotices = Off\n"
+    "; Online, DoNotDisturb or Offline. Offline hides your presence from friends while you can still see theirs.\n"
+    "FriendStatus = Online\n"
     "\n"
     "; Run a local Ryujinx LDN server. Ryujinx players connect to this PC and search for hubs in Local Play.\n"
     "RyuServe = Off\n"
@@ -825,6 +835,7 @@ const ConfigSetting g_settings[] = {
     {"Controls", "FaceButtons", SET_CHOICE, F(face_buttons), 0, 0, 0, "Position|positional|nintendo,Label|labels|xbox",
      NULL, false, ERR_MISC},
     {"Controls", "LeftStickDeadzone", SET_INT, F(stick_deadzone[0]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Controls", "StickCameraSmoothing", stick_camera_smoothing, false),
     {"Controls", "RightStickDeadzone", SET_INT, F(stick_deadzone[1]), 0, 0, 90, NULL, NULL, false, ERR_MISC},
     {"Controls", "Controller", SET_TEXT, F(controller), sizeof g_config.controller, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "MenuConfirm", SET_CHOICE, F(menu_confirm), 0, 0, 0, "Original,South,East", NULL, false, ERR_CONFIRM},
@@ -850,6 +861,9 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Multiplayer", "ShareUrgentCredit", share_urgent, false),
     ON_OFF("Multiplayer", "ShareDeviantCredit", share_deviant, false),
     ON_OFF("Multiplayer", "Direct", ldn_direct, false),
+    ON_OFF("Multiplayer", "AutokickCheaters", ldn_autokick, false),
+    {"Multiplayer", "FriendStatus", SET_CHOICE, F(ldn_friend_status), 0, 0, 0,
+     "Online,DoNotDisturb|DND|Busy,Offline|AppearOffline|Invisible", NULL, false, ERR_NET},
     ON_OFF("Multiplayer", "FriendRequests", ldn_friend_requests, false),
     ON_OFF("Multiplayer", "FriendOnlineNotices", ldn_friend_online_notices, false),
     ON_OFF("Multiplayer", "FriendHubNotices", ldn_friend_hub_notices, false),
@@ -878,6 +892,7 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Graphics", "FixKerning", fix_kerning, false),
     ON_OFF("Graphics", "FixWalkCycle", fix_walk_cycle, true),
     ON_OFF("Graphics", "BoldText", bold_text, false),
+    ON_OFF("Graphics", "CompatibilityMode", compat_mode, true),
     ON_OFF("Controls", "TitleBackExit", title_back_exit, false),
     {"Controls", "PauseKey", SET_TEXT, F(pause_key), sizeof g_config.pause_key, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "ForgeMenuKey", SET_TEXT, F(forge_key), sizeof g_config.forge_key, 0, 0, NULL, NULL, false, ERR_MISC},
@@ -1307,6 +1322,7 @@ void config_load(void) {
     if ((e = getenv("MHGU_FIX_WALK")) && *e) g_config.fix_walk_cycle = atoi(e) != 0;
     if ((e = getenv("MHGU_FIX_KERNING"))) g_config.fix_kerning = atoi(e) != 0;
     if ((e = getenv("MHGU_BOLD_TEXT"))) g_config.bold_text = atoi(e) != 0;
+    if ((e = getenv("MHGU_COMPAT")) && *e) g_config.compat_mode = atoi(e) != 0;
     if ((e = getenv("MHGU_BACKGROUND_INPUT"))) g_config.background_input = atoi(e) != 0;
     if ((e = getenv("MHGU_PAD_POSITIONAL"))) g_config.face_buttons = atoi(e) ? FACE_POSITION : FACE_LABEL;
     if ((e = getenv("MHGU_LDN_PORT")) && atoi(e) > 0) g_config.ldn_port = atoi(e);
@@ -1315,6 +1331,7 @@ void config_load(void) {
     if ((e = getenv("MHGU_LDN_SERVER"))) snprintf(g_config.ldn_server, sizeof g_config.ldn_server, "%s", e);
     if ((e = getenv("MHGU_LDN_KEY"))) snprintf(g_config.ldn_key, sizeof g_config.ldn_key, "%s", e);
     if ((e = getenv("MHGU_LDN_DIRECT"))) g_config.ldn_direct = atoi(e) != 0;
+    if ((e = getenv("MHGU_AUTOKICK"))) g_config.ldn_autokick = atoi(e) != 0;
     if ((e = getenv("MHGU_LDN_RYU"))) snprintf(g_config.ldn_ryu_servers, sizeof g_config.ldn_ryu_servers, "%s", e);
     if ((e = getenv("MHGU_LDN_RYU_HOST"))) snprintf(g_config.ldn_ryu_host, sizeof g_config.ldn_ryu_host, "%s", e);
     if ((e = getenv("MHGU_LDN_ROOM"))) snprintf(g_config.ldn_room_server, sizeof g_config.ldn_room_server, "%s", e);

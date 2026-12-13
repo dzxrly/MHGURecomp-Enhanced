@@ -8,6 +8,7 @@
 extern "C" {
 #endif
 
+enum { FRIEND_STATUS_ONLINE, FRIEND_STATUS_DND, FRIEND_STATUS_OFFLINE };
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
 enum { AUDIO_OUT_STEREO, AUDIO_OUT_51 };
 enum { FACE_POSITION, FACE_LABEL };
@@ -61,6 +62,7 @@ typedef struct {
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
     int face_buttons;         // FACE_*: controller face buttons by position (the Switch layout) or by their labels
+    int stick_camera_smoothing; // [Controls] StickCameraSmoothing: use the game's right-stick smoothing
     int stick_deadzone[2];    // [Controls] Left/RightStickDeadzone: the tilt (percent) a controller's stick starts at
                               // (runtime/host_input.c); 39 is the game's own
     char controller[160];     // [Controls] Controller: "Auto" (or empty), or the controller this window reads, as
@@ -83,6 +85,7 @@ typedef struct {
     char forge_key[32];       // [Controls] ForgeMenuKey: the key that opens and closes Forge's menu (runtime/overlay.cpp),
     int fix_kerning;          // [Graphics] FixKerning: UI text at exact places, even margins, kerning (hle/textlayout.c)
     int fix_walk_cycle;       // [Graphics] FixWalkCycle: the village walk's root motion evened out as it loads (hle/walkcycle.c)
+    int compat_mode;          // [Graphics] CompatibilityMode: leave optional GPU features off (restart)
     int bold_text;            // [Graphics] BoldText: UI letters stretched by the texture inset, as the game draws them
     int title_back_exit;      // [Controls] TitleBackExit: B on the title screen's Main Menu asks to quit (runtime/hle/title_exit.c)
     int backups_on;           // [Save Backups] Backups: a copy of the save at each save (services/fs.c)
@@ -125,6 +128,8 @@ typedef struct {
     int ldn_room_serve_port;  // [Multiplayer] RoomServePort: its port; 0 = 24872, the rooms' default
     int discord;               // [Multiplayer] DiscordRichPresence
     int discord_hunter;        // [Multiplayer] DiscordShowHunter: include the hunter's name and rank
+    int ldn_autokick;         // [Multiplayer] AutokickCheaters: opt-in while hosting
+    int ldn_friend_status;    // [Multiplayer] FriendStatus, one of FRIEND_STATUS_*
     int ldn_friend_requests, ldn_friend_online_notices, ldn_friend_hub_notices;
     int lag_compensation, share_deviant;
     int jit;                  // [Application] experimental interpreter JIT, applied at launch
@@ -241,6 +246,8 @@ void config_store_loaded(const Config *config);
 Config config_editable(void);
 Config config_defaults(void);
 bool config_save(const Config *config, char *error, size_t error_size);
+bool config_save_draft(Config *config, const Config *base, char *error, size_t error_size);
+bool config_toggle_autokick(char *error, size_t error_size);
 bool config_validate(const Config *config, char *error, size_t error_size);
 // Immutable boot settings stay in g_config. These getters are atomic live values.
 void config_runtime_init(const Config *effective); // After environment/Auto resolution at startup.
@@ -284,6 +291,8 @@ bool config_live_share_urgent(void);
 bool config_live_share_deviant(void);
 bool config_live_lag_compensation(void);
 bool config_live_friend_requests(void);
+bool config_live_autokick(void);
+int config_live_friend_status(void);
 bool config_live_ldn_direct(void);
 bool config_live_discord(void);
 bool config_live_discord_hunter(void);
@@ -311,6 +320,7 @@ void config_graphics_hdr_active(bool active);
 void config_graphics_dimensions(uint32_t render[2], uint32_t output[2], bool write);
 
 int config_live_stick_deadzone(int stick);
+int config_live_stick_camera_smoothing(void);
 int config_live_controller(char *buf, size_t size);
 int config_live_pause_key(void);
 int config_live_forge_key(void);

@@ -319,6 +319,8 @@ bool equal(const Config &a, const Config &b) {
     SAME(share_deviant);
     SAME(lag_compensation);
     SAME(ldn_direct);
+    SAME(ldn_autokick);
+    SAME(ldn_friend_status);
     SAME(discord);
     SAME(discord_hunter);
     SAME(ldn_ryu_serve);
@@ -338,6 +340,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(smooth_gradients);
     SAME(fix_kerning);
     SAME(bold_text);
+    SAME(compat_mode);
     SAME(aniso);
     SAME(hdr);
     SAME(hdr_peak);
@@ -374,6 +377,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(fix_walk_cycle);
     SAME(stick_deadzone[0]);
     SAME(stick_deadzone[1]);
+    SAME(stick_camera_smoothing);
     SAME(title_back_exit);
     SAME(quest_hold_send);
     SAME(backups_on);
@@ -781,7 +785,7 @@ void hub_check(std::vector<Row> &rows) {
 
 void network_friends(std::vector<Row> &rows) {
     header(rows, "invite.header", tr("Session codes"));
-    char code[24];
+    char code[24] = "";
     if (ldn_session_code(code, sizeof code)) {
         action(rows, "invite.copy", tr("Copy session code"), [value = std::string(code)]() {
             SDL_SetClipboardText(value.c_str());
@@ -796,10 +800,25 @@ void network_friends(std::vector<Row> &rows) {
         });
     });
 
+    rows.back().help = tr("Enter a hub's session code. The game joins when you're in town. If that fails, the hub appears first in Join Hub for 10 minutes.");
+    char looked_up[24];
+    switch (ldn_invite_state(looked_up, sizeof looked_up)) {
+    case LDN_INVITE_SEARCHING: rows.back().value = tr("Looking up code"); break;
+    case LDN_INVITE_READY: rows.back().value = looked_up; break;
+    case LDN_INVITE_NOT_FOUND: rows.back().value = tr("No hub has that code"); break;
+    case LDN_INVITE_FAILED: rows.back().value = tr("Could not look up the code"); break;
+    case LDN_INVITE_OLD_SERVER: rows.back().value = tr("The hub server is older than this game."); break;
+    }
+
     header(rows, "friends.header", tr("Friends"));
+    add_choice(rows, "friends.status", "Your status", s.draft.ldn_friend_status,
+               {tr("Online"), tr("Do not disturb"), tr("Appear offline")},
+               [](int value) { s.draft.ldn_friend_status = value; }, ini("FriendStatus"));
     add_bool(rows, "friends.requests", tr("Friend requests"), &s.draft.ldn_friend_requests, ini("FriendRequests"));
     add_bool(rows, "friends.online", tr("Friend online notices"), &s.draft.ldn_friend_online_notices, ini("FriendOnlineNotices"));
     add_bool(rows, "friends.hosting", tr("Friend hub notices"), &s.draft.ldn_friend_hub_notices, ini("FriendHubNotices"));
+    std::string own_code;
+    for (const char *p = code; *p; ++p) if (*p != '-') own_code += *p;
     ldn_my_friend_code(code, sizeof code);
     action(rows, "friends.copy", tr("Copy my friend code"), [value = std::string(code)]() {
         SDL_SetClipboardText(value.c_str());
@@ -839,20 +858,29 @@ void network_friends(std::vector<Row> &rows) {
 
     LdnFriend friends[LDN_FRIENDS_MAX];
     int count = ldn_friends(friends, LDN_FRIENDS_MAX, nullptr);
+    bool can_invite = ldn_can_invite();
     for (int i = 0; i < count; ++i) {
         const auto &f = friends[i];
         std::string id = f.code, name = *f.name ? f.name : f.code;
-        if (*f.hub) {
-            action(rows, "friends.join." + id, fmt("Find %s's hub", name.c_str()), [join = std::string(f.hub)]() {
-                if (!ldn_join_code(join.c_str(), s.draft.ldn_server)) s.error = tr("Enable a hub server to join by code.");
+        if (*f.hub && SDL_strcasecmp(f.hub, own_code.c_str())) {
+            action(rows, "friends.join." + id,
+                   fmt(f.invites_us ? "Accept %s's hub invite" : "Join %s's hub", name.c_str()),
+                   [join = std::string(f.hub)]() {
+                       if (!ldn_join_code(join.c_str(), nullptr)) s.error = tr("Enable a hub server to join by code.");
+                   });
+        } else if (!*f.hub && can_invite && f.mutual && f.state != LDN_FRIEND_OFFLINE && f.state != LDN_FRIEND_UNKNOWN) {
+            action(rows, "friends.invite." + id, fmt("Invite %s to your hub", name.c_str()), [id]() {
+                if (const char *why = ldn_friend_invite(id.c_str())) s.error = tr(why);
             });
+            if (f.invited) rows.back().value = tr("Invited to your hub");
         }
         action(rows, "friends.remove." + id, fmt("Remove %s", name.c_str()), [id]() {
             ldn_friend_remove(id.c_str());
             focus("friends.add");
         });
         rows.back().value = tr(f.state == LDN_FRIEND_HOSTING ? "Hosting" : f.state == LDN_FRIEND_IN_HUB ? "In a hub" :
-                               f.state == LDN_FRIEND_ONLINE ? "Online" : f.state == LDN_FRIEND_OFFLINE ? "Offline" : "Unknown");
+                               f.state == LDN_FRIEND_ONLINE ? "Online" : f.state == LDN_FRIEND_BUSY ? "Do not disturb" :
+                               f.state == LDN_FRIEND_OFFLINE ? "Offline" : "Unknown");
     }
 }
 // The key that opens a line of chat; red when the keyboard controls already use it (keymap.h)
@@ -1015,6 +1043,7 @@ void reset_section() {
         c.fix_kerning = f.fix_kerning;
         c.fix_walk_cycle = f.fix_walk_cycle;
         c.bold_text = f.bold_text;
+        c.compat_mode = f.compat_mode;
         c.msaa = f.msaa;
         c.fxaa = f.fxaa;
         c.fxaa_mode = f.fxaa_mode;
@@ -1039,6 +1068,7 @@ void reset_section() {
         SDL_strlcpy(c.controller, f.controller, sizeof c.controller);
         c.stick_deadzone[0] = f.stick_deadzone[0];
         c.stick_deadzone[1] = f.stick_deadzone[1];
+        c.stick_camera_smoothing = f.stick_camera_smoothing;
         c.title_back_exit = f.title_back_exit;
         c.quest_hold_send = f.quest_hold_send;
         break;
@@ -1052,6 +1082,8 @@ void reset_section() {
         c.share_deviant = f.share_deviant;
         c.lag_compensation = f.lag_compensation;
         c.ldn_direct = f.ldn_direct;
+        c.ldn_autokick = f.ldn_autokick;
+        c.ldn_friend_status = f.ldn_friend_status;
         c.discord = f.discord;
         c.discord_hunter = f.discord_hunter;
         c.ldn_ryu_serve = f.ldn_ryu_serve;
@@ -1698,6 +1730,7 @@ std::vector<Row> main_rows() {
         }
         add_bool(r, "text.kerning", "Fix kerning", &c.fix_kerning, ini("FixKerning"));
         add_bool(r, "text.bold", "Bold text", &c.bold_text, ini("BoldText"));
+        add_bool(r, "compat", "Compatibility mode", &c.compat_mode, ini("CompatibilityMode"));
         add_bool(r, "walk.cycle", "Fix walking animation", &c.fix_walk_cycle, ini("FixWalkCycle"));
         break;
     }
@@ -1724,6 +1757,7 @@ std::vector<Row> main_rows() {
         controller_row(r);
         number(r, "deadzone.left", "Left stick dead zone (%)", &c.stick_deadzone[0], 0, 90, 1, ini("LeftStickDeadzone"));
         number(r, "deadzone.right", "Right stick dead zone (%)", &c.stick_deadzone[1], 0, 90, 1, ini("RightStickDeadzone"));
+        add_bool(r, "camera.smooth", "Stick camera smoothing", &c.stick_camera_smoothing, ini("StickCameraSmoothing"));
         add_bool(r, "title.back", "Back at the title asks to quit", &c.title_back_exit, ini("TitleBackExit"));
         add_bool(r, "reward.hold", "Hold A to send items to box", &c.quest_hold_send, ini("HoldASend"));
         shortcut_row(r, "chat.key", "Chat key", ini("ChatKey"), "Press the key for chat (Esc: cancel)", c.chat_key, sizeof c.chat_key);
@@ -1743,6 +1777,7 @@ std::vector<Row> main_rows() {
         add_bool(r, "direct", "Direct connections", &c.ldn_direct, ini("Direct"));
         add_bool(r, "sync", "Sync small monsters", &c.sync_small_monsters, ini("SyncSmallMonsters"));
         add_bool(r, "lagcomp", tr("Lag compensation"), &c.lag_compensation, ini("LagCompensation"));
+        add_bool(r, "autokick", "Autokick Cheaters (Experimental)", &c.ldn_autokick, ini("AutokickCheaters"));
         add_bool(r, "urgent", tr("Share Urgent quest progress"), &c.share_urgent, ini("ShareUrgentCredit"));
         add_bool(r, "deviant", tr("Share Deviant quest progress"), &c.share_deviant, ini("ShareDeviantCredit"));
         add_bool(r, "village", "Village quests in Hub", &c.village_in_hub, ini("VillageQuestsInHub"));
@@ -1915,7 +1950,7 @@ bool save() {
         s.keyboard.original = s.keyboard.buffer;
     }
     char error[512];
-    if (!config_save(&s.draft, error, sizeof error)) {
+    if (!config_save_draft(&s.draft, &s.saved, error, sizeof error)) {
         s.error = tr(error);
         return false;
     }
@@ -2482,6 +2517,8 @@ void settings_panel(bool *open) {
         cheats_rescan();
         load_cheats();
     }
+    if (s.draft.ldn_autokick == s.saved.ldn_autokick)
+        s.draft.ldn_autokick = s.saved.ldn_autokick = config_editable().ldn_autokick;
     if (ui_take_save_folder(s.draft.save_location, sizeof s.draft.save_location))
         s.saved_notice = false;
     const ItemBoxSnapshot *box = item_box_snapshot();

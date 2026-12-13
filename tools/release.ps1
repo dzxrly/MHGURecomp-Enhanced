@@ -29,9 +29,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Draft release/upload failed.' }
     $release = & gh release view $version --repo $repository --json assets | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the uploaded draft.' }
-    $asset = @($release.assets | Where-Object { $_.name -eq [IO.Path]::GetFileName($Archive) })
-    if ($asset.Count -ne 1 -or $asset[0].size -ne (Get-Item -LiteralPath $Archive).Length -or $asset[0].digest -ne "sha256:$expectedHash") {
-        throw 'Uploaded archive does not match the prepared payload; release remains a draft.'
+    $checksumHash = (Get-FileHash -LiteralPath "$Archive.sha256" -Algorithm SHA256).Hash.ToLowerInvariant()
+    foreach ($file in @($Archive, "$Archive.sha256")) {
+        $name = [IO.Path]::GetFileName($file)
+        $asset = @($release.assets | Where-Object { $_.name -eq $name })
+        $hash = if ($file -eq $Archive) { $expectedHash } else { $checksumHash }
+        if ($asset.Count -ne 1 -or $asset[0].size -ne (Get-Item -LiteralPath $file).Length -or $asset[0].digest -ne "sha256:$hash") {
+            throw "Uploaded $name does not match the prepared file. The release remains a draft."
+        }
     }
     & gh release edit $version --repo $repository --draft=false --latest --title $title
     if ($LASTEXITCODE -ne 0) { throw 'Publishing failed; inspect the draft.' }

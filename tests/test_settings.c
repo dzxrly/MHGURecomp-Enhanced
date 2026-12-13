@@ -262,7 +262,7 @@ int main(int argc, char **argv) {
         const char *key = g_settings[i].key;
         assert(g_settings[i].restart == (!strcmp(key, "NRRuntime") || !strcmp(key, "NRPreset") ||
                                           !strcmp(key, "FrameGeneration") || !strcmp(key, "DLSSGeneratedFrames") ||
-                                          !strcmp(key, "FixWalkCycle")));
+                                          !strcmp(key, "FixWalkCycle") || !strcmp(key, "CompatibilityMode")));
     }
     assert(config_restart_key("framerate") == config_restart_key("FPS") && !config_restart_key("NoSuchKey"));
     // The menu's help: the default ini's comments, wrapped lines joined, the default last (none when empty)
@@ -454,8 +454,17 @@ int main(int argc, char **argv) {
     live.ldn_port = 39512;
     strcpy(live.ldn_join, "127.0.0.1");
     live.sync_small_monsters = 1;
+    assert(config_parse(config_setting("FriendStatus"), "Invisible", &live) && live.ldn_friend_status == FRIEND_STATUS_OFFLINE);
+    assert(config_parse(config_setting("FriendStatus"), "Busy", &live) && live.ldn_friend_status == FRIEND_STATUS_DND);
+    live.stick_camera_smoothing = 0;
+    Config base = config_editable();
     assert(!config_restart_required(&live));
-    assert(config_save(&live, error, sizeof error));
+    assert(!base.ldn_autokick && config_toggle_autokick(error, sizeof error));
+    assert(config_live_autokick());
+    // A draft opened before the native toggle keeps the toggle when it saves another setting.
+    assert(config_save_draft(&live, &base, error, sizeof error));
+    assert(live.ldn_autokick && config_live_autokick());
+    assert(config_live_friend_status() == FRIEND_STATUS_DND && !config_live_stick_camera_smoothing());
     assert(!config_menu_chord() && !config_live_share_urgent() && !config_loading_indicator());
     assert(!config_live_bonus_content() && !config_live_village_in_hub());
     assert(config_live_ldn_port() == 39512 && config_live_sync_small_monsters());

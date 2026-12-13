@@ -34,6 +34,7 @@
 #include "forge.h"
 #include "hle/chat.h"
 #include "hle/input.h"
+#include "net/net.h"
 #include "overlay.h"
 #include "rt.h"
 #include "textinput.h"
@@ -232,6 +233,7 @@ static void script_parse(void) {
 //   frame                  log the current frame number
 //   type <text>            type into the game's text entry (runtime/textinput.c); textkey enter|escape|backspace
 //   mousemove <x> <y> <ms> mouse look as if the mouse moved at that many counts a second (y down) for that long
+//   joincode <code>        ask the game to join a hub by session code
 static SDL_SpinLock shot_lock;
 static char shot_request[256], burst_name[200];
 static bool shot_notify;
@@ -584,6 +586,10 @@ static void control_poll(void) {
             }
             if (!strcmp(cmd, "textkey")) {
                 textinput_key(!strcmp(arg, "enter") ? TI_ENTER : !strcmp(arg, "escape") ? TI_CANCEL : TI_NONE);
+                continue;
+            }
+            if (!strcmp(cmd, "joincode")) {
+                LOG("[control] joincode %s: %s\n", arg, ldn_join_code(arg, NULL) ? "asked" : "not a code");
                 continue;
             }
             if (!strcmp(cmd, "shot")) {

@@ -51,7 +51,7 @@ static void job_stat(int kind, uint64_t t0) {
 }
 
 // ================================================================== submissions
-// A submission = optional upload command buffer + the main one, signalling the timeline with its number.
+// A submission = optional upload command buffer + the main one, tracked by a timeline or by fences.
 #define SUBS 8
 typedef struct {
     VkCommandBuffer main, upload;
@@ -67,7 +67,58 @@ static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
 static void ss_forget(void);
 
+// A signalled fence covers prior submissions on the same queue. The fence ring outlives the SUBS command buffer
+// slots, which wait for their previous work before reuse. Keep a fence intact while a thread is waiting on it.
+#define SEQ_FENCES 64
+static struct { VkFence fence; int waiters; } seq_fence[SEQ_FENCES];
+static uint64_t fence_done, fence_last;
+static pthread_mutex_t fence_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fence_idle = PTHREAD_COND_INITIALIZER;
+
+static VkFence seq_fence_take(uint64_t seq) {
+    size_t i = seq % SEQ_FENCES;
+    pthread_mutex_lock(&fence_lock);
+    while (seq_fence[i].waiters) pthread_cond_wait(&fence_idle, &fence_lock);
+    if (seq_fence[i].fence) {
+        if (seq - SEQ_FENCES > fence_done) FATAL("[vk] submission fence is still in use\n");
+        VK_CHECK(vkResetFences(g_vk.dev, 1, &seq_fence[i].fence));
+    } else {
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(g_vk.dev, &fi, NULL, &seq_fence[i].fence));
+    }
+    VkFence fence = seq_fence[i].fence;
+    pthread_mutex_unlock(&fence_lock);
+    return fence;
+}
+
+static VkResult fence_wait(uint64_t seq, uint64_t timeout) {
+    pthread_mutex_lock(&fence_lock);
+    if (seq <= fence_done) {
+        pthread_mutex_unlock(&fence_lock);
+        return VK_SUCCESS;
+    }
+    size_t i = seq % SEQ_FENCES;
+    VkFence fence = seq_fence[i].fence;
+    seq_fence[i].waiters++;
+    pthread_mutex_unlock(&fence_lock);
+    VkResult r = vkWaitForFences(g_vk.dev, 1, &fence, VK_TRUE, timeout);
+    pthread_mutex_lock(&fence_lock);
+    if (r == VK_SUCCESS && fence_done < seq) fence_done = seq;
+    if (--seq_fence[i].waiters == 0) pthread_cond_broadcast(&fence_idle);
+    pthread_mutex_unlock(&fence_lock);
+    return r;
+}
+
 uint64_t vk_completed_seq(void) {
+    if (g_vk.fences) {
+        pthread_mutex_lock(&fence_lock);
+        while (fence_done < fence_last &&
+               vkGetFenceStatus(g_vk.dev, seq_fence[(fence_done + 1) % SEQ_FENCES].fence) == VK_SUCCESS)
+            fence_done++;
+        uint64_t v = fence_done;
+        pthread_mutex_unlock(&fence_lock);
+        return v;
+    }
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v);
     return v;
@@ -76,12 +127,18 @@ uint64_t vk_completed_seq(void) {
 void vk_wait_seq(uint64_t seq) {
     if (!seq || vk_exiting()) return;  // (exit in progress: never reach the driver from a late guest thread)
     uint64_t t0_ = plat_now_ns();
-    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_vk.timeline,
-                              .pValues = &seq};
-    VkResult r = vkWaitSemaphores(g_vk.dev, &wi, 10ull * 1000000000ull);
+    uint64_t timeout = 10ull * 1000000000ull;
+    VkResult r;
+    if (g_vk.fences) {
+        r = fence_wait(seq, timeout);
+    } else {
+        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                  .pSemaphores = &g_vk.timeline, .pValues = &seq};
+        r = vkWaitSemaphores(g_vk.dev, &wi, timeout);
+    }
     stat_wait_ns += plat_now_ns() - t0_;
     if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
-    else if (r != VK_SUCCESS) FATAL("vkWaitSemaphores: %d (device lost)\n", r);
+    else if (r != VK_SUCCESS) FATAL("%s: %d (device lost)\n", g_vk.fences ? "vkWaitForFences" : "vkWaitSemaphores", r);
 }
 
 uint64_t vk_pending_seq(void) { return submit_seq + 1; }
@@ -161,7 +218,19 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ts, .waitSemaphoreCount = wait ? 1 : 0,
                        .pWaitSemaphores = &wait, .pWaitDstStageMask = &wait_stage, .commandBufferCount = n,
                        .pCommandBuffers = cbs, .signalSemaphoreCount = signal ? 2 : 1, .pSignalSemaphores = sig};
-    VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE));
+    VkFence fence = VK_NULL_HANDLE;
+    if (g_vk.fences) {
+        fence = seq_fence_take(submit_seq + 1);
+        si.pNext = NULL;
+        si.signalSemaphoreCount = signal ? 1 : 0;
+        si.pSignalSemaphores = &signal;
+    }
+    VK_CHECK(vkQueueSubmit(g_vk.queue, 1, &si, fence));
+    if (g_vk.fences) {
+        pthread_mutex_lock(&fence_lock);
+        fence_last = submit_seq + 1;
+        pthread_mutex_unlock(&fence_lock);
+    }
     pthread_mutex_lock(&seq_lock);
     submit_seq++;
     pthread_mutex_unlock(&seq_lock);
@@ -1270,7 +1339,7 @@ static uint32_t leading_clears(uint32_t w, uint32_t h, bool stencil) {
     uint32_t got = 0;
     uint64_t p = cur_rec;
     for (int n = 0; n < 64; n++) {
-        const CmdRec *r = (const CmdRec *)G2H((uint32_t)p);
+        const CmdRec *r = (const CmdRec *)cmd_ptr(p);
         bool full = sc[0] <= 0 && sc[1] <= 0 && (int64_t)sc[0] + sc[2] >= w && (int64_t)sc[1] + sc[3] >= h;
         switch (r->op) {
         case CMD_JUMP: p = r->x[0]; continue;
@@ -2427,6 +2496,7 @@ static uint64_t prog_content_key(const uint64_t chash[2], const ShaderKey *vkey,
     h = hash_words(h, &fkey->alpha_func, 1);
     if (fkey->alpha_coverage) h = hash_words(h, &fkey->alpha_coverage, 1);  // (MSAA variant)
     if (fkey->hdr) h = hash_words(h, &fkey->hdr, 1);  // (HDR variant, hdr.c)
+    if (maxwell_no_int64) h = hash_words(h ^ 0x6e6f363475ull, "no64", 4);  // (Compatibility mode's 32-bit translation)
     return h ? h : 1;
 }
 
@@ -4978,7 +5048,7 @@ void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 static void exec_list(uint64_t handle, int depth) {
     uint64_t p = handle;
     for (int guard = 0; guard < 10000000; guard++) {
-        CmdRec *r = (CmdRec *)G2H((uint32_t)p);
+        CmdRec *r = (CmdRec *)cmd_ptr(p);
         void *x = r->extra;
         cur_rec = p;
         switch (r->op) {

@@ -17,6 +17,9 @@
 #endif
 
 static Config saved, startup;
+static SDL_SpinLock saved_lock;
+static SDL_Mutex *save_mutex;
+static SDL_InitState save_init;
 static Config graphics;
 static uint64_t graphics_revision;
 static SDL_SpinLock graphics_lock;
@@ -125,6 +128,7 @@ const char *config_neural_rendering_hint(void) {
 static SDL_AtomicInt live_kerning;
 static SDL_AtomicInt live_bold;
 static SDL_AtomicInt live_stick_deadzone[2] = {{39}, {39}};
+static SDL_AtomicInt live_stick_camera_smoothing = {1};
 static SDL_SpinLock live_controller_lock;  // [Controls] Controller (runtime/host_input.c)
 static char live_controller[sizeof saved.controller] = "Auto";
 static int live_controller_gen;
@@ -151,6 +155,7 @@ static SDL_AtomicInt live_ldn_port = {39500}, live_sync_small_monsters;
 static SDL_AtomicInt live_village, live_bonus, live_urgent, live_menu_chord, live_loading;
 static SDL_AtomicInt live_deviant, live_lagcomp, live_friend_requests, live_friend_online, live_friend_hub;
 static SDL_AtomicInt live_ldn_direct, live_discord, live_discord_hunter;
+static SDL_AtomicInt live_autokick, live_friend_status;
 static SDL_SpinLock live_hp_lock;
 static HpScale live_hp;
 static char live_ldn_join[sizeof saved.ldn_join];
@@ -179,6 +184,8 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->aniso != saved.aniso) config_set_live_aniso(c->aniso);
     for (int i = 0; i < 2; i++)
         if (all || c->stick_deadzone[i] != saved.stick_deadzone[i]) SDL_SetAtomicInt(&live_stick_deadzone[i], c->stick_deadzone[i]);
+    if (all || c->stick_camera_smoothing != saved.stick_camera_smoothing)
+        SDL_SetAtomicInt(&live_stick_camera_smoothing, c->stick_camera_smoothing);
     if (all || strcmp(c->controller, saved.controller)) {
         SDL_LockSpinlock(&live_controller_lock);
         SDL_strlcpy(live_controller, c->controller, sizeof live_controller);
@@ -217,6 +224,8 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->share_deviant != saved.share_deviant) SDL_SetAtomicInt(&live_deviant, c->share_deviant);
     if (all || c->lag_compensation != saved.lag_compensation) SDL_SetAtomicInt(&live_lagcomp, c->lag_compensation);
     if (all || c->ldn_direct != saved.ldn_direct) SDL_SetAtomicInt(&live_ldn_direct, c->ldn_direct);
+    if (all || c->ldn_autokick != saved.ldn_autokick) SDL_SetAtomicInt(&live_autokick, c->ldn_autokick);
+    if (all || c->ldn_friend_status != saved.ldn_friend_status) SDL_SetAtomicInt(&live_friend_status, c->ldn_friend_status);
     if (all || c->discord != saved.discord) SDL_SetAtomicInt(&live_discord, c->discord);
     if (all || c->discord_hunter != saved.discord_hunter) SDL_SetAtomicInt(&live_discord_hunter, c->discord_hunter);
     if (all || c->ldn_friend_requests != saved.ldn_friend_requests) SDL_SetAtomicInt(&live_friend_requests, c->ldn_friend_requests);
@@ -242,7 +251,9 @@ static void publish_live(const Config *c, bool all) {
 }
 void config_store_loaded(const Config *c) {
     publish_live(c, !have_saved);
+    SDL_LockSpinlock(&saved_lock);
     saved = *c; have_saved = true;
+    SDL_UnlockSpinlock(&saved_lock);
     SDL_SetAtomicInt(&language, c->language);
     SDL_SetAtomicInt(&title_back_exit, c->title_back_exit);
     SDL_SetAtomicInt(&audio_output, c->audio_output);
@@ -328,6 +339,8 @@ bool config_live_bonus_content(void) { return SDL_GetAtomicInt(&live_bonus); }
 bool config_live_share_urgent(void) { return SDL_GetAtomicInt(&live_urgent); }
 bool config_live_share_deviant(void) { return SDL_GetAtomicInt(&live_deviant); }
 bool config_live_lag_compensation(void) { return SDL_GetAtomicInt(&live_lagcomp); }
+bool config_live_autokick(void) { return SDL_GetAtomicInt(&live_autokick); }
+int config_live_friend_status(void) { return SDL_GetAtomicInt(&live_friend_status); }
 bool config_live_friend_requests(void) { return SDL_GetAtomicInt(&live_friend_requests); }
 bool config_live_ldn_direct(void) { return SDL_GetAtomicInt(&live_ldn_direct); }
 bool config_live_discord(void) { return SDL_GetAtomicInt(&live_discord); }
@@ -360,7 +373,12 @@ void config_set_game_language(int value) {
     if (value >= MENU_LANG_ENGLISH && value < MENU_LANG_GAME) SDL_SetAtomicInt(&game_language, value);
 }
 int config_language(void) { return config_resolve_language(SDL_GetAtomicInt(&language)); }
-Config config_editable(void) { return saved; }
+Config config_editable(void) {
+    SDL_LockSpinlock(&saved_lock);
+    Config value = saved;
+    SDL_UnlockSpinlock(&saved_lock);
+    return value;
+}
 float config_audio_gain(void) {
     if (SDL_GetAtomicInt(&mute_in_background) && !SDL_GetAtomicInt(&window_focused)) return 0.0f;
     return SDL_GetAtomicInt(&volume) / 100.0f;
@@ -406,7 +424,6 @@ bool config_validate(const Config *c, char *error, size_t size) {
 
 // What config_save writes: a setting of the table (setting) or a Quest<number> entry (setting NULL)
 typedef struct { const ConfigSetting *setting; const char *section; char key[64], value[256]; bool seen, described; } Entry;
-#define ENTRY_MAX (HP_QUESTS_MAX + 128)
 static bool nr_entry(const Entry *e) {
     return e->setting && (!strncmp(e->key, "NR", 2) || !strcmp(e->key, "NeuralRendering"));
 }
@@ -486,11 +503,58 @@ static void write_entry(FILE *out, Entry *e, const char *line, const char *eq, c
     else fprintf(out, "%.*s %s%s", (int)(eq - line + 1), line, e->value, newline);
     e->seen = true;
 }
+static bool save_file(const Config *c, char *error, size_t error_size);
+
+static bool lock_save(char *error, size_t error_size) {
+    if (SDL_ShouldInit(&save_init)) {
+        save_mutex = SDL_CreateMutex();
+        bool ready = save_mutex != NULL;
+        SDL_SetInitialized(&save_init, ready);
+        if (!ready) return fail(error, error_size, SDL_GetError());
+    }
+    SDL_LockMutex(save_mutex);
+    return true;
+}
+
 bool config_save(const Config *c, char *error, size_t error_size) {
+    if (!lock_save(error, error_size)) return false;
+    bool ok = save_file(c, error, error_size);
+    SDL_UnlockMutex(save_mutex);
+    return ok;
+}
+
+bool config_save_draft(Config *c, const Config *base, char *error, size_t error_size) {
+    if (!lock_save(error, error_size)) return false;
+    Config merged = *c;
+    // The game can change Autokick while an F1 draft is open. Keep that change unless the draft edited it.
+    if (c->ldn_autokick == base->ldn_autokick) merged.ldn_autokick = saved.ldn_autokick;
+    bool ok = save_file(&merged, error, error_size);
+    if (ok) *c = merged;
+    SDL_UnlockMutex(save_mutex);
+    return ok;
+}
+
+bool config_toggle_autokick(char *error, size_t error_size) {
+    if (!lock_save(error, error_size)) return false;
+    Config c = saved;
+    c.ldn_autokick = !config_live_autokick();
+    bool ok = save_file(&c, error, error_size);
+    // An environment override may have made the live state differ from the saved preference.
+    if (ok) SDL_SetAtomicInt(&live_autokick, c.ldn_autokick);
+    SDL_UnlockMutex(save_mutex);
+    return ok;
+}
+
+static bool save_file(const Config *c, char *error, size_t error_size) {
     if (!config_validate(c, error, error_size)) return false;
-    static Entry entries[ENTRY_MAX];  // (big: off the stack)
+    char path[1100];
+    config_path(path, sizeof path);
+    char temp[1200];
+    if (snprintf(temp, sizeof temp, "%s.settings-%llu.tmp", path, (unsigned long long)SDL_GetTicksNS()) >= (int)sizeof temp)
+        return fail(error, error_size, "Settings path is too long.");
+    Entry *entries = malloc((size_t)(g_nsettings + c->hp.quests) * sizeof *entries);
+    if (!entries) return fail(error, error_size, "Not enough memory to save settings.");
     int n = 0;
-    if (g_nsettings + c->hp.quests > ENTRY_MAX) return fail(error, error_size, "Too many settings to save (ENTRY_MAX).");
     for (int i = 0; i < g_nsettings; i++) {
         Entry *e = &entries[n++];
         e->setting = &g_settings[i], e->section = g_settings[i].section, e->seen = e->described = false;
@@ -504,15 +568,17 @@ bool config_save(const Config *c, char *error, size_t error_size) {
         snprintf(e->key, sizeof e->key, "Quest%u", c->hp.quest[i].quest);
         snprintf(e->value, sizeof e->value, "%g, %g, %g, %g", (double)v[0], (double)v[1], (double)v[2], (double)v[3]);
     }
-    char path[1100];
-    config_path(path, sizeof path);
-    char temp[1200];
-    if (snprintf(temp, sizeof temp, "%s.settings-%llu.tmp", path, (unsigned long long)SDL_GetTicksNS()) >= (int)sizeof temp)
-        return fail(error, error_size, "Settings path is too long.");
     FILE *in = fopen(path, "rb");
-    if (!in && errno != ENOENT) return fail(error, error_size, "Cannot read the existing settings file.");
+    if (!in && errno != ENOENT) {
+        free(entries);
+        return fail(error, error_size, "Cannot read the existing settings file.");
+    }
     FILE *out = fopen(temp, "wbx");
-    if (!out) { if (in) fclose(in); return fail(error, error_size, "Cannot create a temporary settings file."); }
+    if (!out) {
+        if (in) fclose(in);
+        free(entries);
+        return fail(error, error_size, "Cannot create a temporary settings file.");
+    }
     char line[4096], section[128] = "";
     const char *newline = "\n";
     bool ok = true, ended_line = true;
@@ -589,6 +655,7 @@ bool config_save(const Config *c, char *error, size_t error_size) {
         fprintf(out, "%s[%s]%s", newline, entries[i].section, newline);
         flush_section(out, entries, n, entries[i].section, newline);
     }
+    free(entries);
     if (fflush(out) || ferror(out)) ok = false;
 #ifdef _WIN32
     if (_commit(_fileno(out))) ok = false;
@@ -608,6 +675,7 @@ bool config_save(const Config *c, char *error, size_t error_size) {
     return true;
 }
 
+int config_live_stick_camera_smoothing(void) { return SDL_GetAtomicInt(&live_stick_camera_smoothing); }
 int config_live_stick_deadzone(int stick) { return SDL_GetAtomicInt(&live_stick_deadzone[stick != 0]); }
 
 int config_live_controller(char *buf, size_t size) {

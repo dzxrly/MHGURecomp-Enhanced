@@ -25,6 +25,7 @@
 #include "shader.h"
 
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
+bool maxwell_no_int64;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
 int maxwell_dbg_reg;
@@ -1199,8 +1200,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     } else if (OPM(0x1c00000000000000ull, 0xfe00000000000000ull)) {  // IADD32I (CC bit 52, X bit 53)
         bool wcc = bits(w, 52, 1), x = bits(w, 53, 1);
         if (wcc || x) { c->uses_cc = true; if (wcc) c->cc_zs = 2; }
-        sp(&c->body, "    { ulong sum = ulong(%s%s) + ulong(0x%08xu)%s;%s\n", bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32),
-           x ? " + ulong(cc)" : "", wcc ? " cc = uint(sum >> 32) & 1u;" : "");
+        if (c->glsl && maxwell_no_int64)  // (the same sum and carry in 32-bit words)
+            sp(&c->body, "    { uint k1, k2 = 0u; uint sum = uaddCarry(uint(%s%s), 0x%08xu, k1);%s%s\n", bits(w, 56, 1) ? "-" : "", R(a),
+               (uint32_t)bits(w, 20, 32), x ? " sum = uaddCarry(sum, cc, k2);" : "", wcc ? " cc = (k1 + k2) & 1u;" : "");
+        else
+            sp(&c->body, "    { ulong sum = ulong(%s%s) + ulong(0x%08xu)%s;%s\n", bits(w, 56, 1) ? "-" : "", R(a), (uint32_t)bits(w, 20, 32),
+               x ? " + ulong(cc)" : "", wcc ? " cc = uint(sum >> 32) & 1u;" : "");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
         sp(&c->body, "    }\n");
     } else if (OPM(0x5cc0000000000000ull, 0xfff0000000000000ull) || OPM(0x4cc0000000000000ull, 0xfff0000000000000ull) ||
@@ -1208,9 +1213,16 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         bool wcc3 = bits(w, 47, 1), x3 = bits(w, 48, 1);
         if (wcc3 || x3) {  // carry in/out (64-bit address math)
             c->uses_cc = true; if (wcc3) c->cc_zs = 2;
-            sp(&c->body, "    { ulong sum = ulong(%s%s) + ulong(%s%s) + ulong(%s%s)%s;\n", bits(w, 51, 1) ? "-" : "", R(a),
-               bits(w, 50, 1) ? "-" : "", B(false), bits(w, 49, 1) ? "-" : "", R((int)bits(w, 39, 8)), x3 ? " + ulong(cc)" : "");
-            if (wcc3) sp(&c->body, "      cc = uint(sum >> 32) & 1u;\n");
+            if (c->glsl && maxwell_no_int64) {  // (the carry out is bit 0 of the high word: the carries' sum's low bit)
+                sp(&c->body, "    { uint k1, k2, k3 = 0u; uint sum = uaddCarry(uint(%s%s), uint(%s%s), k1); sum = uaddCarry(sum, uint(%s%s), k2);%s\n",
+                   bits(w, 51, 1) ? "-" : "", R(a), bits(w, 50, 1) ? "-" : "", B(false), bits(w, 49, 1) ? "-" : "",
+                   R((int)bits(w, 39, 8)), x3 ? " sum = uaddCarry(sum, cc, k3);" : "");
+                if (wcc3) sp(&c->body, "      cc = (k1 + k2 + k3) & 1u;\n");
+            } else {
+                sp(&c->body, "    { ulong sum = ulong(%s%s) + ulong(%s%s) + ulong(%s%s)%s;\n", bits(w, 51, 1) ? "-" : "", R(a),
+                   bits(w, 50, 1) ? "-" : "", B(false), bits(w, 49, 1) ? "-" : "", R((int)bits(w, 39, 8)), x3 ? " + ulong(cc)" : "");
+                if (wcc3) sp(&c->body, "      cc = uint(sum >> 32) & 1u;\n");
+            }
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
             sp(&c->body, "    }\n");
         } else {
@@ -1462,7 +1474,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         bool right = (w >> 56) == 0x5c || (w >> 57) == (0x38 >> 1);
         const char *sh = ((w >> 60) == 3) ? B(false) : R((int)bits(w, 20, 8));
         const char *hi = R((int)bits(w, 39, 8));
-        if (right) sprintf(t, "uint((((ulong(%s) << 32) | ulong(%s)) >> (%s & 31u)))", hi, R(a), sh);
+        if (c->glsl && maxwell_no_int64) sprintf(t, "shf_%c(uint(%s), uint(%s), uint(%s))", right ? 'r' : 'l', hi, R(a), sh);
+        else if (right) sprintf(t, "uint((((ulong(%s) << 32) | ulong(%s)) >> (%s & 31u)))", hi, R(a), sh);
         else sprintf(t, "uint((((ulong(%s) << 32) | ulong(%s)) << (%s & 31u)) >> 32)", hi, R(a), sh);
         set_reg(c, d, t);
     } else if (OPM(0xeed0000000000000ull, 0xfff8000000000000ull) || OPM(0xeed8000000000000ull, 0xfff8000000000000ull)) {  // LDG / STG
@@ -1472,11 +1485,22 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int64_t off = sbits(w, 20, 24);
         c->info->uses_gmem = true;
         char addr[256];
-        if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
-        else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
-        else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
-        sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
-           (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
+        if (c->glsl && maxwell_no_int64) {
+            // Keep both address words through the addition and subtraction. Valid offsets into MHGU's heap fit in uint.
+            const char *lo = a == RZ ? "0u" : R(a), *hi = a == RZ || !wide ? "0u" : R(a + 1);
+            sp(&c->body, "    { uint carry, borrow; uint addrLo = uaddCarry(uint(%s), 0x%08xu, carry);\n"
+                         "      uint ga = usubBorrow(addrLo, 0x%08xu, borrow);\n"
+                         "      uint gaHi = uint(%s) + 0x%08xu + carry - 0x%08xu - borrow;\n"
+                         "      bool ok = gaHi == 0u && ga < 0x%08xu;\n",
+               lo, (uint32_t)off, (uint32_t)maxwell_gmem_base, hi, off < 0 ? 0xFFFFFFFFu : 0u,
+               (uint32_t)(maxwell_gmem_base >> 32), (uint32_t)maxwell_gmem_size);
+        } else {
+            if (a == RZ) sprintf(addr, "ulong(%lld)", (long long)off);
+            else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
+            else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
+            sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
+               (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
+        }
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
@@ -1488,8 +1512,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             // Anything outside the table goes to the heap as before.
             c->info->uses_gmem_map = true;
             static const char *const gl_small[] = {
-                "(%s >> (uint(ga & 3ul) * 8u)) & 0xFFu", "uint(sx8(%s >> (uint(ga & 3ul) * 8u)))",
-                "(%s >> (uint(ga & 2ul) * 8u)) & 0xFFFFu", "uint(sx16(%s >> (uint(ga & 2ul) * 8u)))"};
+                "(%s >> ((uint(ga) & 3u) * 8u)) & 0xFFu", "uint(sx8(%s >> ((uint(ga) & 3u) * 8u)))",
+                "(%s >> ((uint(ga) & 2u) * 8u)) & 0xFFFFu", "uint(sx16(%s >> ((uint(ga) & 2u) * 8u)))"};
             sp(&c->body, "      uint fw = ok ? gfind(uint(ga)) : 0xFFFFFFFFu;\n");
             if (!store) {
                 if (size < 4) {
@@ -1513,8 +1537,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 c->info->uses_gmem_store = true;
                 if (size < 4) {
                     uint32_t m = size < 2 ? 0xFFu : 0xFFFFu;
-                    const char *bm = size < 2 ? "3ul" : "2ul";
-                    sp(&c->body, "      if (ok) { uint sh = uint(ga & %s) * 8u; uint v = (%s & 0x%xu) << sh;\n", bm, R(d), m);
+                    sp(&c->body, "      if (ok) { uint sh = (uint(ga) & %uu) * 8u; uint v = (%s & 0x%xu) << sh;\n",
+                       size < 2 ? 3u : 2u, R(d), m);
                     sp(&c->body, "        if (fw != 0xFFFFFFFFu) { atomicAnd(gfast_.w[fw], ~(0x%xu << sh)); atomicOr(gfast_.w[fw], v); }\n", m);
                     sp(&c->body, "        else { atomicAnd(gmem_.w[uint(ga >> 2)], ~(0x%xu << sh)); atomicOr(gmem_.w[uint(ga >> 2)], v); } }\n", m);
                 } else {
@@ -1525,10 +1549,10 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             }
         } else if (c->glsl) {  // gmem_.w[]: 32-bit words; sub-word accesses within the containing word
             static const char *const gl_small[] = {
-                "(gmem_.w[uint(ga >> 2)] >> (uint(ga & 3ul) * 8u)) & 0xFFu",
-                "uint(sx8(gmem_.w[uint(ga >> 2)] >> (uint(ga & 3ul) * 8u)))",
-                "(gmem_.w[uint(ga >> 2)] >> (uint(ga & 2ul) * 8u)) & 0xFFFFu",
-                "uint(sx16(gmem_.w[uint(ga >> 2)] >> (uint(ga & 2ul) * 8u)))"};
+                "(gmem_.w[uint(ga >> 2)] >> ((uint(ga) & 3u) * 8u)) & 0xFFu",
+                "uint(sx8(gmem_.w[uint(ga >> 2)] >> ((uint(ga) & 3u) * 8u)))",
+                "(gmem_.w[uint(ga >> 2)] >> ((uint(ga) & 2u) * 8u)) & 0xFFFFu",
+                "uint(sx16(gmem_.w[uint(ga >> 2)] >> ((uint(ga) & 2u) * 8u)))"};
             if (!store) {
                 if (size < 4) {
                     if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, gl_small[size], d); }
@@ -1542,8 +1566,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             } else {
                 c->uses_gmem_store = true;
                 if (size < 4)
-                    sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = uint(ga & %s) * 8u; atomicAnd(gmem_.w[wi], ~(0x%xu << sh)); "
-                       "atomicOr(gmem_.w[wi], (%s & 0x%xu) << sh); }\n", size < 2 ? "3ul" : "2ul", size < 2 ? 0xFFu : 0xFFFFu, R(d),
+                    sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = (uint(ga) & %uu) * 8u; atomicAnd(gmem_.w[wi], ~(0x%xu << sh)); "
+                       "atomicOr(gmem_.w[wi], (%s & 0x%xu) << sh); }\n", size < 2 ? 3u : 2u, size < 2 ? 0xFFu : 0xFFFFu, R(d),
                        size < 2 ? 0xFFu : 0xFFFFu);
                 else
                     for (int k = 0; k < nw; k++)
@@ -1791,9 +1815,14 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
     }
 }
 
+#define GLSL_INT64_EXT "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+// maxwell_no_int64: SHF's funnel shifts in 32-bit words (as uint((hi:lo) >> s) / uint(((hi:lo) << s) >> 32), s & 31)
+static const char glsl_prelude_no_int64[] =
+    "uint shf_r(uint hi, uint lo, uint s) { s &= 31u; return s == 0u ? lo : (lo >> s) | (hi << (32u - s)); }\n"
+    "uint shf_l(uint hi, uint lo, uint s) { s &= 31u; return s == 0u ? hi : (hi << s) | (lo >> (32u - s)); }\n";
 static const char glsl_prelude[] =
     "#version 460\n"
-    "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+    GLSL_INT64_EXT
     "#extension GL_KHR_shader_subgroup_basic : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
@@ -1862,7 +1891,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
-    sp(&s, "%s", glsl_prelude);
+    if (maxwell_no_int64) {  // (the prelude without the int64 extension line, and the 32-bit helpers)
+        const char *ext = strstr(glsl_prelude, GLSL_INT64_EXT);
+        sp(&s, "%.*s%s%s", (int)(ext - glsl_prelude), glsl_prelude, ext + strlen(GLSL_INT64_EXT), glsl_prelude_no_int64);
+    } else {
+        sp(&s, "%s", glsl_prelude);
+    }
     if (stage == STAGE_FRAGMENT)
         sp(&s, "layout(push_constant) uniform HostRaster { vec2 fragment_scale; } host_raster;\n");
     for (int i = 0; i < 18; i++) {

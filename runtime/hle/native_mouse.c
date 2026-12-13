@@ -187,10 +187,30 @@ static unsigned inversion(uint32_t offset) {
 static void camera(Cpu *c) {
     uint32_t cam = c->r[0];
     bool ordinary = c->r[14] == 0x224f00u;
+    // The aim update sets bit 1 at +0x98 before the ordinary handler when it
+    // owns the camera. The quest camera clears those bits each update.
+    bool unsmoothed = ordinary && !config_live_stick_camera_smoothing() &&
+                      LD32(cam) == VT_CAMERA && !(LD32(cam + 0x98) & 2);
+    int16_t pitch_before = unsmoothed ? (int16_t)LD16(cam + 0x9e8) : 0;
+    uint16_t yaw_before = unsmoothed ? LD16(cam + 0x9ec) : 0;
     fnhook_call_original(c, FN_CAMERA);
+    if (unsmoothed) {
+        int pitch = (int16_t)LD16(cam + 0x9e8) - pitch_before;
+        uint16_t yaw = LD16(cam + 0x9ec) - yaw_before;
+        // Shift the eased angles by the stick's turn, preserving any gap
+        // left by a recenter or camera adjustment. The caller recenters later.
+        if (pitch) {
+            int current = (int16_t)LD16(cam + 0x9e0) + pitch;
+            if (current < -0x3f00) current = -0x3f00;
+            if (current > 0x3f00) current = 0x3f00;
+            ST16(cam + 0x9e0, current);
+        }
+        if (yaw) ST16(cam + 0x9e4, LD16(cam + 0x9e4) + yaw);
+    }
     // 2255cc also serves Quick Aim. Only its ordinary-camera caller owns raw
     // camera counts; inject before recenter / auto pitch / terrain processing.
-    if (!ordinary || LD32(cam) != VT_CAMERA || !LD32(cam + 0x85c) || LD8(cam + 0x43a) || LDF(cam + 0x1c) <= 0) return;
+    if (!native_mouse_enabled() || !ordinary || LD32(cam) != VT_CAMERA ||
+        !LD32(cam + 0x85c) || LD8(cam + 0x43a) || LDF(cam + 0x1c) <= 0) return;
     double dx, dy;
     if (!take(&dx, &dy)) return;
     ST32(cam + 0xa30, LD32(cam + 0xa30) | (dx != 0 ? 2 : 0) | (dy != 0 ? 1 : 0));
@@ -465,11 +485,16 @@ static void target_camera(Cpu *c) {
 }
 
 void native_mouse_init(void) {
+    // The stick camera setting is live in either input mode.
+    if (LD32(FN_CAMERA) != 0xe92d4ff0)
+        FATAL("stick camera: unsupported game function entry\n");
+    if (!fnhook_set(FN_CAMERA, hle_register("native-mouse:camera", camera)))
+        FATAL("stick camera: unable to install camera hook\n");
     if (g_config.input_mode != INPUT_KEYBOARD_MOUSE) return;
     const char *e = getenv("MHGU_NATIVE_MOUSE");
     if (e && !strcmp(e, "0")) return;  // diagnostic control run only
     // These function entries belong to the supported Switch GU 1.4.0 dump.
-    if (LD32(FN_INPUT) != 0xe30113cc || LD32(FN_CAMERA) != 0xe92d4ff0 || LD32(FN_AIM) != 0xe92d4830 ||
+    if (LD32(FN_INPUT) != 0xe30113cc || LD32(FN_AIM) != 0xe92d4830 ||
         LD32(FN_AIM_PITCH) != 0xe92d4070 || LD32(FN_AIM_YAW) != 0xe92d4010)
         FATAL("native mouse: unsupported game function entries\n");
     e = getenv("MHGU_NATIVE_MOUSE_DEG_PER_COUNT");
@@ -481,7 +506,6 @@ void native_mouse_init(void) {
     }
     trace = getenv("MHGU_NATIVE_MOUSE_LOG") != NULL;
     if (!fnhook_set(FN_INPUT, hle_register("native-mouse:input", input_frame)) ||
-        !fnhook_set(FN_CAMERA, hle_register("native-mouse:camera", camera)) ||
         !fnhook_set(FN_AIM, hle_register("native-mouse:aim", aim)) ||
         !fnhook_set(FN_AIM_PITCH, hle_register("native-mouse:aim-pitch", aim_pitch)) ||
         !fnhook_set(FN_AIM_YAW, hle_register("native-mouse:aim-yaw", aim_yaw)))
