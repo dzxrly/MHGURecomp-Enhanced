@@ -156,6 +156,20 @@ int main(int argc, char **argv) {
     assert(fabsf(config_live_fov()-1.6f)<0.001f && fabsf(config_live_fps()-144.5f)<0.001f);
     Config volume_only=c; volume_only.volume=35;
     char error[256];
+    {  // VSync keeps old On/Off spellings and saves all three modes without a restart.
+        const ConfigSetting *vs=config_setting("VSync");
+        Config live=config_editable(); char v[32];
+        assert(vs && !vs->restart && config_defaults().vsync==VSYNC_LOW_LATENCY);
+        assert(config_parse(vs,"off",&live) && live.vsync==VSYNC_OFF);
+        assert(config_parse(vs,"1",&live) && live.vsync==VSYNC_LOW_LATENCY);
+        assert(config_parse(vs,"true",&live) && live.vsync==VSYNC_LOW_LATENCY && !config_parse(vs,"maybe",&live));
+        assert(config_parse(vs,"Smooth",&live) && live.vsync==VSYNC_SMOOTH);
+        config_format(vs,&live,v,sizeof v); assert(!strcmp(v,"Smooth"));
+        assert(config_save(&live,error,sizeof error) && config_live_vsync()==VSYNC_SMOOTH && !config_restart_required(&live));
+        assert(config_parse(vs,"low latency",&live) && live.vsync==VSYNC_LOW_LATENCY);
+        config_format(vs,&live,v,sizeof v); assert(!strcmp(v,"On"));
+        assert(config_save(&live,error,sizeof error) && config_live_vsync()==VSYNC_LOW_LATENCY);
+    }
     assert(config_save(&volume_only,error,sizeof error));
     assert(fabsf(config_live_fov()-1.6f)<0.001f && fabsf(config_live_fps()-144.5f)<0.001f);
     float camera_before=camera_fovy(0.5f,g_render_aspect);

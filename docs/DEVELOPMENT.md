@@ -95,7 +95,7 @@ The default build compiles a minimal pinned FFmpeg 9.0.2 with MP4/MOV demuxing, 
 
 `VERSION` contains the enhanced-edition semantic version, starting at `0.1.0`. `UPSTREAM_VERSION` identifies the stable MHGURecomp release corresponding to the selective integration. When a maintenance release includes validated upstream changes and the review covers a newer stable release, use that upstream release number. Record the actual adopted commits and deferred changes in the release notes. The prepared game library has its own compatibility check.
 
-Enhanced `0.5.0` integrates upstream stable `0.22.2` (`7f9fcd6`) and five subsequent fixes through `a08fbae` for ARM NEON instructions, Mod hook capacity, keyboard state reads and video decoding. The recompiler and host use the same NEON helpers. The default Windows game-library ID at this revision is `8309cf71012bd328`. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for the adopted commits and deferred changes.
+Enhanced `0.6.0` targets upstream stable `0.23.2` (`3fd2041`) and reviews all 39 commits in `a08fbae..0a04ddc`, including the sole post-tag commit `0a04ddc` updating `modmaker-guidance.md`. The prepared game library for this target is the official Windows `0.23.2` `mhgugame.dll` with library ID `f6c390a138c688b1`. See the [upstream synchronization ledger](UPSTREAM_SYNC.md) for integrated, adapted and skipped commits.
 
 | Item | Format | Example |
 | --- | --- | --- |
@@ -152,6 +152,8 @@ The renderer separates the scene from the HUD. Shared preparation under `runtime
 
 With temporal processing off and a native render height above 1080, the game allocates its screen-sized targets against a 1080-line baseline at the requested aspect ratio. Vulkan scales those targets and draws to the requested size. At 16:9 and 3840×2160, the guest uses 1920×1080 dimensions and the host renders 3840×2160. The startup log reports both sizes.
 
+`[Graphics] VSync` accepts `Off`, `On` (`Low latency` in F1, mailbox falling back to FIFO, default) and `Smooth` (FIFO). `Off` prefers immediate presentation and falls back to mailbox, then FIFO. When `FPS` matches the monitor's refresh rate, `Smooth` displays every frame in turn for steadier pacing at one extra frame of latency. On minimized or zero-sized windows, the renderer marks the retained swapchain unavailable and rebuilds it on restoration before acquiring another image.
+
 ### Native HDR
 
 `[HDR] HDR = On` prefers HDR10 with `HDRFormat = Auto` and can use scRGB on a compatible display. The renderer falls back to SDR if neither HDR format is available. While HDR is configured, F1 offers only non-temporal anti-aliasing methods and reports `Off (HDR)` for the current upscaler, Neural Rendering and frame generation. Turning HDR off restores the saved temporal settings. See [native HDR output](HDR.md) for display setup and the rendering path.
@@ -173,7 +175,9 @@ See `GRAPHICS_RUNTIME_GROUPS` in [the packer](../tools/dist.py) for the exact fi
 
 ### FSR
 
-Set `MHGU_FSR_FP16=0` to use 32-bit floating-point shaders for FSR 3.1. The quest-reward screen displays the snapshot copied by the game. For drivers that lose the Vulkan device, enable `[Graphics] CompatibilityMode` and restart. It selects fence-based submissions, software ASTC decoding, standard border colors and 32-bit arithmetic in translated shaders. The renderer also selects 32-bit arithmetic on devices without 64-bit integer support.
+Set `MHGU_FSR_FP16=0` to use 32-bit floating-point shaders for FSR 3.1. The quest-reward screen displays the snapshot copied by the game. For drivers that lose the Vulkan device, enable `[Graphics] CompatibilityMode` and restart. It selects fence-based submissions, software ASTC decoding, standard border colors and 32-bit arithmetic in translated shaders. The renderer also selects 32-bit arithmetic automatically on devices without `shaderInt64` support even with `CompatibilityMode` off. `MHGU_VK_NO_INT64=0` overrides that fallback, and `MHGU_VK_FAKE_NO_INT64=1` simulates the missing feature. Upstream's Intel Ice Lake report still lost the device with `CompatibilityMode` and 32-bit shaders enabled (`f0d39c5`).
+
+With `CompatibilityMode` on (or `MHGU_GPU_STEPS=1`), `runtime/nvn/vulkan/gpusteps.c` records per-step GPU progress markers for render passes, dispatches, copies and window presentation so `VK_ERROR_DEVICE_LOST` logs identify the last started step, its neighbors and the pass's shader hashes. Memory status is logged at startup and on device loss even with `CompatibilityMode` off. `MHGU_GPU_LOST_TEST=<frame>,<step>` simulates a loss for diagnostics.
 
 FSR 3.1 uses the vendored FidelityFX Vulkan implementation, runtime-compiled shader permutations and the common scene/depth/motion inputs. Object velocities, reactive masks and animated-surface handling reduce history errors. FSR 4 uses a compatible AMD driver provider when enabled by the build; failure selects FSR 3.1 and the menu reports the actual backend. AMD driver binaries are not distributed.
 
@@ -230,6 +234,8 @@ Higher residual gains can make contours more pronounced. Level 1 uses the neural
 
 `[Controls] StickCameraSmoothing` controls how the hunt camera eases after a stick turn. The native relative mouse path keeps its own camera response.
 
+Above 30 fps with `[Controls] ComboInputWindow = Lenient`, `runtime/hle/combowin.c` holds back a new R/ZR press (along with X or A pressed meanwhile) until waited time reaches one 30 fps frame (`WAIT_STEP = 2.0`), rounded up to whole game updates (5 updates or about 34.72 ms at 144 fps). That lets R+X (such as Charge Blade's Morph Slash) or R+X+A land together instead of triggering guard first, while `Strict` or 30 fps keeps original behavior. Other high-frame-rate timing adaptations step the body-push pass on 30 fps updates (`pushstep.c`, `MHGU_NO_PUSHSTEP=1`), align delayed hunter attack windows to 30 fps poses (`atkstep.c`) and end monster position holds within their update above 60 fps (`poslock.c`, `MHGU_NO_POSLOCK=1`).
+
 On Windows, startup offers Controller or Keyboard/Mouse before creating the game window. Start saves `InputMode` and the inverse of the "Don't ask again" checkbox as `[Controls] AskInputOnStartup`; Cancel does not start the game. Automated control/hidden runs skip this chooser. `InputMode = Keyboard_Mouse_Input` activates the native hooks. The local character's actual equipment selects Ranged for Light Bowgun, Heavy Bowgun and Bow, and Melee for other Hunter weapons/Prowler. Changing equipment releases held inputs and queued wheel steps. Controllers remain available.
 
 Relative mouse counts expire after 100 ms and are consumed during valid game input stages. Menus, focus, capture and original action gates discard blocked motion. Ordinary camera changes occur before recenter, pitch and terrain logic. Bowgun/Bow aiming updates authoritative aim before camera synchronization; original aiming delays, recovery, pitch bounds and action constraints remain active. Ordinary movement with a ranged weapon leaves mouse look available unless the game's aim checks are actually active.
@@ -258,9 +264,18 @@ The Auto prompt pack carries Melee/Ranged text and atlas variants for seven game
 
 The Forge loader supports 1.x plugins and the 2.0 file, draw callback and texture APIs. File calls use the game's mounted filesystems, including mod overlays. The window callbacks run for game frames before the host presents them. Registered ImGui textures use the existing guest-canvas mapping. Their Vulkan descriptors retire when the drawing submissions complete and are recreated when the ImGui backend rebuilds.
 
+For cross-platform mod compatibility, see the pinned upstream [modmaker-guidance.md](https://github.com/morerokk/MHGURecomp/blob/0a04ddc/modmaker-guidance.md).
+
+- Relative offsets resolve game addresses from `forge_mem_getMainTextAddr()` (for example `g_text + (addr - 0x200000u)`). Check the first two instruction words before hooking, and avoid hardcoding absolute recomp addresses (`0x200000` here, `0x704000` in Ryujinx).
+- Memory warnings protect the shared 64 MB malloc heap used by Switch Forge. Keep static data/bss small and load assets from RomFS (`app:/nativeNX/...`). `runtime/forge.c` warns loudly in `log.txt` when one plugin's image exceeds 5 MB or its live `malloc`/`new` allocations exceed 10 MB, and logs `[forge] [WARN]` for null-page or unmapped accesses that crash on Switch or emulators. Put gameplay changes in Forge plugins rather than engine modules.
+- Optional symbols cover recomp-only Forge extras such as `forge_graphics_isMenuOpen`, `forge_graphics_isInitialized`, `forge_input_getMouse`, `forge_input_getMouseMove`, `forge_input_setMouseFree`, `forge_input_getKeybind`, `forge_input_setKeybind`, `forge_input_getModKeybind` and `forge_input_getKeyPressed`. Declare them `__attribute__((weak))` and check each pointer before calling instead of probing memory layouts. Real Forge provides `forge_graphics_isMenuVisible`.
+- Partial `.arc` files ship only changed entries (archive version 17, matching existing game archives by internal name and type) under `romfs/nativeNX/partial/<YourMod>/<path under nativeNX>`, for example `romfs/nativeNX/partial/<YourMod>/loc/arc/resident.arc`. Keep new archives and non-archive files at their normal paths. [ArcBarber](https://gamebanana.com/tools/24820) can build partial archives, and emulator players need [Partial Arc Support](https://gamebanana.com/mods/752016) (ignored by the recomp). For each loaded mod, normal files apply first and then its `partial/` folders. Within a single mod, `partial/` subfolders apply in case-insensitive alphabetical order, while multiple mods apply in mod load order. Archive caches key off file change stamps (`ChangeTime` on NTFS) via `PlatListFn` and `plat_file_stamp`.
+
 Enable engine modules in `engine_modules/enabled.txt` using one module folder name per line. On Windows, the binary is `engine_modules/<name>/<name>.dll`. See the [example](../extras/example-engine-module) and [host interface](../runtime/engine_module_api.h). The host checks the interface version before loading and calls the shutdown handler after GPU work drains.
 
 The experimental x64 just-in-time (JIT) compiler for interpreted guest instructions is off by default. Enable `[Application] JIT` in Misc and restart. `MHGU_JIT=0` keeps interpreted execution for troubleshooting. Mod branches targeting a relocated subsdk keep their original bytes visible to Forge plugins while executing at the relocated destination. Save commits wait for files still open for writing by other guest threads.
+
+`runtime/dispatch.c` indexes hooks and interpreted functions with open-addressed tables (asserted at most half full). `runtime/interp.c` tracks interpreted ranges with bitmaps storing one bit per 256-byte address chunk, and `runtime/interp_jit.h` hashes JIT block entries to reduce evictions. `make gen` and `make test-lift` run from the repository root so `$(PY)`, `GAME=` and `GEN=` work without `tools/venv` and accept absolute paths. Optional monster AI and quest debug traces (`MHGU_PUSHTRACE`, `MHGU_RATETRACE`, `MHGU_AGGROTRACE`, `MHGU_EMDUMP`, `MHGU_DUMMY_FIXED`, `MHGU_DUMMY_NOSTOP` and quest traces in `quickhunt.c`/`villagehub.c`) default to off.
 
 `SaveLocation` points to the folder containing `save_0` and applies on restart. `MHGU_SAVE_DIR` takes precedence when set.
 
@@ -283,7 +298,7 @@ The Cheats page saves disabled entries in `cheats/_off.txt` and applies them at 
 Run the checks corresponding to the changed areas:
 
 ```sh
-make test-settings test-settings-panel test-settings-locale test-item-box test-cheats test-interpreter test-engine-modules
+make test-settings test-settings-panel test-settings-locale test-item-box test-cheats test-modlist test-interpreter test-engine-modules
 make test-camera-aspect test-hud-layout test-forge-draw-vertices
 make test-forge-canvas test-forge-overlay
 make test-keyboard-mouse test-keyboard-mouse-assets
@@ -314,13 +329,17 @@ With `LagCompensation` on, the attacking hunter can report melee, bow and bowgun
 
 The optional server provides discovery and relay for compatible clients. LAN play can use direct discovery; direct hosts need a reachable configured TCP/UDP port (default 39500). Internet clients configure the same `[Multiplayer] Server` and optional `Key`.
 
-Link protocol 4 interoperates with upstream protocol 3 and 4 clients. Session codes and mutual friends use a protocol 4 hub server. Find session codes, friend requests and the friends list on the Network page. The friend identity and list live alongside `save_0`. Enhanced's older protocol 2 clients can keep using a separate server pool with one another.
+Link protocol 5 (minimum 3) interoperates with protocol 3, 4 and 5 clients, and the hub server's default `-link-pool` is `3-5`. Session codes and mutual friends use a protocol 4 or newer hub server. Find session codes, friend requests and the friends list on the Network page. The friend identity and list live alongside `save_0`. Enhanced's older protocol 2 clients can keep using a separate server pool with one another.
+
+Protocol 5 clients broadcast their active mod folder names (in load order) and enabled cheat code names (with master-code flags) inside the hub via `F_AUX` `0xEC` (up to 16 KB, checked by sender address on the host). Hosts attach a compact list of up to 1024 bytes to hub listings and searches (`MODS` frame 9 and `HUBS5`) when the server advertises support (`HOSTED` flag 1). Sent mod folder names and cheat code names are self-reported by the client and cannot be treated as enforced verification or anti-cheat. Enhanced implements the transport without a dedicated UI displaying peers' lists.
 
 Set your status to Do not disturb to suppress friend notices and hide your joinable hub, or Appear offline to hide your presence. Friends can invite one another to a hub. Joining by code starts the in-game join from town, or waits until the hunter returns from a quest. A host can enable the experimental `AutokickCheaters` check in Network settings or when creating a hub. The host checks incompatible weapon classes, hunting styles and moves. Damage variation alone never triggers a kick.
 
+Network hardening restricts session-code takeover to the host's address and rejects `UPDATE` requests that change session ID or BSSID. Hosts enforce per-slot relay and pinned slots, route hit-port datagrams to `hitsync` only in crossplay hubs, match bans by a friend-secret-derived hello ID (MAC only for older builds) and refuse duplicate MACs. Link sends go through per-link queues drained by writer threads (4 MB cap) alongside hello and LAN-probe limits. Game-side bounds cap part-break counts at 14 (including a hook at `0x2cb22c`) and validate hit-report mount slots and small-monster latch joints.
+
 Compatible hub clients try UDP hole punching to establish a direct peer connection and keep hub relay available when a direct route fails. Emulator Crossplay can join Ryujinx LDN sessions and ENet rooms used by the yuzu/suyu family. Configure the endpoints under `[Multiplayer]` with `RyuServers`, `RyuHost` or `RoomServer`, and restart after changing them. See the [server documentation](../server/README.md) for hosting and protocol details.
 
-To host for Ryujinx, enable `RyuServe` and make the configured `RyuServePort` (default 30456) reachable over TCP and UDP. On Windows, set `ldn_server` in `%APPDATA%\Ryujinx\Config.json` to the host address and port, then search for the hub in-game. See the upstream FAQ in [English](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.md), [Simplified Chinese](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.zh-CN.md), [Spanish](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.es.md) or [Korean](https://github.com/morerokk/MHGURecomp/blob/0.22.2/FAQ.ko.md).
+To host for Ryujinx, enable `RyuServe` and make the configured `RyuServePort` (default 30456) reachable over TCP and UDP. On Windows, set `ldn_server` in `%APPDATA%\Ryujinx\Config.json` to the host address and port, then search for the hub in-game. See the upstream FAQ in [English](https://github.com/morerokk/MHGURecomp/blob/0.23.2/FAQ.md), [Simplified Chinese](https://github.com/morerokk/MHGURecomp/blob/0.23.2/FAQ.zh-CN.md), [Spanish](https://github.com/morerokk/MHGURecomp/blob/0.23.2/FAQ.es.md) or [Korean](https://github.com/morerokk/MHGURecomp/blob/0.23.2/FAQ.ko.md).
 
 `DiscordRichPresence` publishes current activity through the Discord desktop app. `DiscordShowHunter` controls whether the activity includes the hunter's name and rank. Both settings are in `[Multiplayer]`.
 

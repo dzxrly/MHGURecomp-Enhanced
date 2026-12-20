@@ -24,6 +24,7 @@ struct Module;
 
 void mods_make_dir(void);  // creates an empty mods/ (standalone: shows players where mods go)
 int mods_romfs_layers(const char **out, int max);  // host folders to layer over the RomFS, in order
+int mods_loaded(const char **out, int max);  // the mods running (folder names, load order): how many, up to max given
 const char *mods_keyboard_mouse_prompt_pack(void);  // selected Auto layer's private atlas pack, or NULL
 void mods_patch_module(struct Module *m, const uint8_t build_id[32]);  // exefs patches for a loaded module
 void mods_patch_code(void);  // then the patches of main's and sdk's code: once the dispatch tables are set up
@@ -33,6 +34,8 @@ bool mods_code_word(uint32_t pc, uint32_t *word);  // retarget a mod's unchanged
 // skip: a file to pass over (and its mod's name), else NULL.
 const char *mods_exefs_file(const char *name, char *path, size_t n, bool (*skip)(const char *path, const char *mod));
 void forge_init(void);  // Forge plugins from the mods' RomFS (runtime/forge.c): before the game starts
+// A plugin's import of the game's malloc, free, operator new... : the counting wrapper bound in its place, else 0
+uint32_t forge_alloc_import(const char *name);
 void hpscale_init(void);  // large monster HP by the number of hunters (runtime/hle/hpscale.c)
 bool hpscale_village_from_hub(uint32_t quest);
 void netrate_init(void);  // log UDP and RPC send rates with MHGU_NETRATE
@@ -41,7 +44,9 @@ void villagehub_tick(struct Cpu *c);
 void villagehub_init(void);  // Village quests at the Hub / Pub counter (runtime/hle/villagehub.c)
 void hatestep_init(void);
 void shellstep_init(void);
+void poslock_init(void);
 void atkstep_init(void);
+void pushstep_init(void);
 void hitsync_init(void);
 void urgentcredit_init(void);
 void dummy_init(void);

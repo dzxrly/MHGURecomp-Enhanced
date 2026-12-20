@@ -85,7 +85,9 @@ static void boot(const char *root) {
     walkcycle_init();
     fastload_init();
     shellstep_init();
+    poslock_init();
     atkstep_init();
+    pushstep_init();
     urgentcredit_init();
     dummy_init();
     netrate_init();

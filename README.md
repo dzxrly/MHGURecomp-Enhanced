@@ -44,6 +44,7 @@ Wider ratios show more of the scene on both sides at the same vertical field of 
 
 - **Anti-aliasing / upscaling** offers FXAA, MSAA, FSR 3.1, FSR 4, XeSS SR and DLSS SR / DLAA. MSAA is unavailable while neural rendering or frame generation is active. FSR 4 falls back to FSR 3.1 when needed. F1 reports the active backend and render size.
 - **Frame generation** offers FSR or DLSS. Save and restart after changing the backend or DLSS multiplier. **Frame rate limit** caps rendered frames. **Performance overlay** shows presented and rendered frame rates, plus super-resolution status.
+- **VSync** offers **Off** (lowest delay, may tear, best above your refresh rate), **On** (**Low latency** in F1, no tearing, default) and **Smooth** (every frame shown in turn, steadiest when FPS matches your refresh rate, one frame more delay). DLSS frame generation requires immediate presentation and overrides VSync.
 
 Enable **DLSS 5 Neural Rendering** in F1. The default `NRRuntime = Auto` selects the NVIDIA runtime on RTX 50 or the community SM89 runtime on RTX 40. Use `NRRuntime` in the INI to override that choice. [Runtime files and sources](third_party/ngx/README.md)
 
@@ -157,6 +158,8 @@ Original firing recovery, aiming delays and attack-turning restrictions still ap
 To import a Switch save, back up the destination, then copy your `system` and `system_backup` into `save_0`.
 
 Choose **Local Wireless** in the game. LAN/virtual-LAN players can discover rooms directly. Internet play uses the same compatible client, hub server and optional matchmaking key, configured under **F1 → Network**. Direct hosting requires reachable TCP/UDP port 39500 by default.
+
+Compatible link protocol 5 clients share active mod folder names and enabled cheat code names, including master-code flags, inside the hub. When the server supports it, hosts also attach a compact list of up to 1024 bytes to the hub listing. Clients self-report these lists, and they are not enforced checks.
 
 Put each mod in its own `mods/` directory. Enable/order it in **F1 → Mods**, then restart; later conflicting mods take priority. Put MHGU 1.4.0 cheat text files in `cheats/`; prefix a filename with `_` to disable it. The included Auto prompt mod follows equipment and game language. Optional monster-HP and Hub/Village settings are under Misc. Bonus downloads can be imported when a separately supplied `bonus/system` donor is present and `BonusContent = On`.
 

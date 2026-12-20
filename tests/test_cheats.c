@@ -53,7 +53,10 @@ int main(int argc, char **argv) {
     cheats_init();
     assert(cheats_count() == 4 && cheats_master(3) && cheats_on(3));
     assert(LD32(MAIN_BASE + 0x3000) == 0x77);
+    char names[4][96];
+    bool master[4];
     if (argc == 3) {
+        assert(cheats_running(names, master, 4) == 1 && master[0] && !strcmp(names[0], "Master"));
         assert(!cheats_on(0) && !cheats_on(1) && !cheats_on(2));
         assert(LD32(MAIN_BASE) == 0xe1a00000 && LD32(MAIN_BASE + 0x2000) == 0);
         remove(path); remove(off);
@@ -61,9 +64,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     assert(LD32(MAIN_BASE) == 0x22222222 && LD32(MAIN_BASE + 0x2000) == 99 && interpreted);
+    // The list sent to the hub follows the enabled cheats in load order, including the always-on master.
+    assert(cheats_running(names, master, 4) == 4 && !strcmp(names[0], "A") && !strcmp(names[1], "B") && !master[0]);
     bool on[] = {true, false, true, false};
     assert(cheats_set(on, 4, error, sizeof error)); tick();
     assert(LD32(MAIN_BASE) == 0x11111111 && cheats_on(3));
+    assert(cheats_running(names, master, 4) == 3 && !strcmp(names[1], "Money") && master[2]);
+    assert(cheats_running(names, master, 0) == 3);
     on[0] = false;
     assert(cheats_set(on, 4, error, sizeof error)); tick();
     assert(LD32(MAIN_BASE) == 0xe1a00000);

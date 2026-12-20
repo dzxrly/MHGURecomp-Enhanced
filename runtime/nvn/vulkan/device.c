@@ -2,8 +2,8 @@
 //   MHGU_VK_VALIDATION=1   Khronos validation layer (MSYS2 package vulkan-validation-layers)
 //   MHGU_GPU=<index>       which Vulkan device (default: the first discrete GPU)
 //   MHGU_VSYNC=0|1         0: no vsync (tearing possible, lowest latency), 1: classic vsync (FIFO). Default: the
-//                          settings' VSync - On: mailbox (no tearing; the game paces itself), FIFO where there is
-//                          none (the R9's driver), Off: immediate, then mailbox, then FIFO if unavailable.
+//                          settings' VSync - On (Low latency): mailbox, then FIFO if unavailable. Smooth: FIFO.
+//                          Off: immediate, then mailbox, then FIFO if unavailable.
 //                          MHGU_VK_PRESENT=fifo|mailbox|immediate overrides the preferred mode.
 //   MHGU_SHOT_AT=<frame>[,<frame>...]   save the window image at those presented frames as shots/frame_N.png
 //   MHGU_FPS=1             frames per second in the log every 2 s
@@ -360,8 +360,15 @@ static void create_device(void) {
     g_vk.max_aniso = h->samplerAnisotropy ? fmaxf(1, g_vk.props.limits.maxSamplerAnisotropy) : 1;
     b->textureCompressionBC = h->textureCompressionBC;
     b->textureCompressionASTC_LDR = g_vk.astc = h->textureCompressionASTC_LDR && !no_astc;
-    maxwell_no_int64 = vk_compat("MHGU_VK_NO_INT64") || !h->shaderInt64;
-    b->shaderInt64 = !maxwell_no_int64;
+    // A missing feature selects 32-bit game shaders even outside CompatibilityMode (#535).
+    const char *fake = getenv("MHGU_VK_FAKE_NO_INT64"), *no64 = getenv("MHGU_VK_NO_INT64");
+    if (fake && atoi(fake)) h->shaderInt64 = VK_FALSE;
+    bool int64_missing = !h->shaderInt64 && !(no64 && *no64);
+    maxwell_no_int64 = vk_compat("MHGU_VK_NO_INT64") || int64_missing;
+    b->shaderInt64 = h->shaderInt64 && !maxwell_no_int64;
+    if (!h->shaderInt64)
+        LOG(maxwell_no_int64 ? "[vk] no shaderInt64: shaders in 32-bit integers\n"
+                             : "[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
     g_vk.depth_clamp = h->depthClamp;
@@ -471,7 +478,7 @@ static void create_device(void) {
     }
     LOG("[vk] features: divisor %d, custom border %d, BC %d, ASTC %d, exclusive full screen off %d\n", g_vk.divisor,
         g_vk.custom_border, h->textureCompressionBC, g_vk.astc, no_exclusive);
-    if (g_config.compat_mode || no_astc || no_border || g_vk.fences || robust2 || maxwell_no_int64)
+    if (g_config.compat_mode || no_astc || no_border || g_vk.fences || robust2 || (maxwell_no_int64 && !int64_missing))
         LOG("[vk] compatibility: %s, %s, robust buffers/images %d/%d\n",
             g_vk.fences ? "fences for submissions" : "timeline semaphores for submissions",
             maxwell_no_int64 ? "32-bit game shaders" : "64-bit game shader integers enabled", robust_buffers, robust_images);
@@ -491,6 +498,7 @@ static void create_device(void) {
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = VK_API_VERSION_1_2};
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
+    vk_steps_init(vk_compat("MHGU_GPU_STEPS"));
 
     if (!g_vk.fences) {
         VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -597,7 +605,8 @@ static VkPresentModeKHR present_mode(bool dlss) {
     // also queued behind the display's, dropping to ~26 fps on the R9. FIFO where there is no mailbox.
     const char *e = getenv("MHGU_VK_PRESENT"), *v = getenv("MHGU_VSYNC");
     if (!e && v) e = atoi(v) ? "fifo" : "immediate";
-    if (!e) e = swapchain_vsync ? "mailbox" : "immediate";  // (mhgurecomp.ini VSync)
+    // At the refresh rate, FIFO shows each frame even when the game's clock drifts past the display latch (#558).
+    if (!e) e = swapchain_vsync == VSYNC_SMOOTH ? "fifo" : swapchain_vsync == VSYNC_LOW_LATENCY ? "mailbox" : "immediate";
     if (dlss) e = "immediate"; // Streamline's Vulkan frame generation has no application VSync mode.
     VkPresentModeKHR want = !strcmp(e, "fifo") ? VK_PRESENT_MODE_FIFO_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
@@ -773,7 +782,11 @@ static VkRenderPass window_pass(VkFormat fmt, bool clear, VkImageLayout final) {
     return rp;
 }
 
+// The previous handle can survive a zero-sized surface, but must not be acquired again.
+static bool swapchain_ready;
+
 static void create_swapchain(void) {
+    swapchain_ready = false;
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
     int w, h;
@@ -891,6 +904,7 @@ static void create_swapchain(void) {
         VK_CHECK(vkCreateFramebuffer(g_vk.dev, &fi, NULL, out ? &hdr_fb[i] : &sc_fb[i]));
     }
     if (out) hdr_send_metadata(true);
+    swapchain_ready = true;
     __atomic_store_n(&watch_extent, ((uint64_t)ext.width << 32) | ext.height, __ATOMIC_RELAXED);
     __atomic_store_n(&watch_mode, ci.presentMode, __ATOMIC_RELAXED);
     LOG("[vk] swapchain %ux%u, %u images, format %d%s, %s\n", ext.width, ext.height, g_vk.sc_count, sf.format,
@@ -901,7 +915,7 @@ static void recreate_swapchain(void) {
     step_begin(STEP_SWAPCHAIN);
     vk_wait_seq(vk_pending_seq() - 1);
     vk_fg_wait();
-    vkDeviceWaitIdle(g_vk.dev);
+    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));
     // The vendor can finish queued presents while the old swapchain drains.
     if (fg_backend && sc_proxy && g_vk.swapchain) accumulate_presents(read_vendor_presents());
     create_swapchain();
@@ -931,16 +945,20 @@ static Frame cur_frame;
 static bool frame_begin(bool direct) {
     int w, h;
     SDL_GetWindowSizeInPixels(ui_window(), &w, &h);
-    __atomic_store_n(&watch_flags, SDL_GetWindowFlags(ui_window()), __ATOMIC_RELAXED);
-    if (!w || !h) return false;  // minimised
+    SDL_WindowFlags flags = SDL_GetWindowFlags(ui_window());
+    __atomic_store_n(&watch_flags, flags, __ATOMIC_RELAXED);
+    if (!w || !h || (flags & SDL_WINDOW_MINIMIZED)) {
+        swapchain_ready = false;
+        return false;
+    }
     // All GPU mutations happen here under vk_lock(), after resolving the old
     // scene. Existing attachment caches defer old image destruction safely.
     int msaa = config_live_msaa();
     if (configured_msaa < 0) configured_msaa = g_graphics.msaa;
     if (msaa != configured_msaa && (!g_fsr_on || msaa == 1)) { vk_set_msaa((uint32_t)msaa); configured_msaa = msaa; }
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height ||
+    if (!swapchain_ready || !g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height ||
         config_live_vsync() != swapchain_vsync || hdr_wanted() != swapchain_hdr) recreate_swapchain();
-    if (!g_vk.swapchain) return false;
+    if (!swapchain_ready || !g_vk.swapchain) return false;
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
     vk_wait_seq(slot_seq[slot]);
@@ -950,17 +968,19 @@ static bool frame_begin(bool direct) {
     step_end();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
-        if (!g_vk.swapchain) return false;
+        if (!swapchain_ready || !g_vk.swapchain) return false;
         acquire = use_present_proxy() ? fg_api.acquire : vkAcquireNextImageKHR;
         step_begin(STEP_ACQUIRE);
         r = acquire(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
         step_end();
     }
+    if (r == VK_ERROR_DEVICE_LOST) vk_lost_report("device lost during acquire");
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
     slot_seq[slot] = vk_pending_seq();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);  // (the game's image is complete before it is sampled)
+    vk_step(cb, "the window picture, %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     VkClearValue black = {.color.float32 = {0, 0, 0, 1}};
     cur_frame.direct = direct && g_hdr_out && !sc_proxy;
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = cur_frame.direct ? hdr_clear_pass : sc_pass,
@@ -1077,6 +1097,7 @@ static int64_t frame_end(const char *shot_path, bool shot_notify, bool *generate
     step_begin(STEP_PRESENT);
     VkResult r = present(g_vk.queue, &pi);
     step_end();
+    if (r == VK_ERROR_DEVICE_LOST) vk_lost_report("device lost during present");
     if (generated && fg && fg_backend == FG_DLSS) vk_dlss_fg_present_marker(false);
     // Read completed vendor presents even if this particular submit did not reach the screen.
     const int64_t presented = fg ? read_vendor_presents() : (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR);
@@ -1260,7 +1281,7 @@ void backend_present(NvnTexture *t) {
     g_present_count = __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
     vk_graphics_apply();
     if (!g_graphics.hdr) hdr_broken = false;
-    if (hdr_wanted() != swapchain_hdr) recreate_swapchain();
+    if (swapchain_ready && hdr_wanted() != swapchain_hdr) recreate_swapchain();
     {   // (debug) MHGU_CONTROL "dump": the next whole frame's passes (exec.c dump_pass)
         extern volatile int g_dump_active, g_dump_request;
         extern int g_dump_no, g_dump_frame;

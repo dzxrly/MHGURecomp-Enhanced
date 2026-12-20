@@ -10,6 +10,7 @@ extern "C" {
 
 enum { FRIEND_STATUS_ONLINE, FRIEND_STATUS_DND, FRIEND_STATUS_OFFLINE };
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
+enum { VSYNC_OFF, VSYNC_LOW_LATENCY, VSYNC_SMOOTH };  // immediate, mailbox, FIFO
 enum { AUDIO_OUT_STEREO, AUDIO_OUT_51 };
 enum { FACE_POSITION, FACE_LABEL };
 enum { COMBO_LENIENT, COMBO_STRICT };  // [Controls] ComboInputWindow (runtime/hle/combowin.c)
@@ -58,7 +59,7 @@ typedef struct {
     int width, height;        // screen / window size (Fullscreen: the monitor mode)
     int render_w, render_h;   // the game's 3D resolution (16:9)
     int fps;                  // frame rate cap: 30..240
-    int vsync;                // 1: present without tearing (mailbox / FIFO, at most the refresh rate), 0: immediate
+    int vsync;                // VSYNC_*: Off, On (low latency), Smooth
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
     int face_buttons;         // FACE_*: controller face buttons by position (the Switch layout) or by their labels

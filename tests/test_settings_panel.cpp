@@ -26,6 +26,7 @@ volatile uint64_t g_present_count;  // config.c's preview-camera frame age
 extern "C" int config_player_bind(int, int) { return 0; }
 extern "C" int host_input_controllers(HostPad *, int) { return 0; }
 extern "C" const char *plat_utf8_path(const char *path, char *, size_t) { return path; }
+extern "C" bool plat_file_stamp(const char *, uint64_t *, int64_t *, int64_t *) { return false; }
 extern "C" bool overlay_uses_gamepad(void) { return hint_input.gamepad; }
 extern "C" const char *g_game_dir = "obj/settings-test/game";  // (modorder.c compares archives with the game's)
 extern "C" void ui_request_action(bool restart) { requested = restart ? 2 : 1; }

@@ -30,7 +30,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -46,6 +46,7 @@
 #include "../overlay.h"
 #include "../settings_locale.h"
 #include "discord.h"  // (presence_hunter_name)
+#include "modlist.h"
 #include "net.h"
 #include "room.h"
 #include "ryuldn.h"
@@ -81,6 +82,54 @@ static void hset_timeout(hsock s, int ms) {
 }
 #endif
 
+// Waits up to ms for any of n sockets (BADSOCK: none) to be readable (or writable, `write`: also a connect's failure);
+// ready[i] says which. > 0: some are. Not select() outside Windows: there fd_set is a bitmap of FD_SETSIZE (1024) bits,
+// and a socket numbered past it (Android lets a process open far more files, and a host takes connections from anyone)
+// was written outside the set, on the stack. Windows' fd_set is a list of sockets, any number.
+static int hwait(const hsock *s, int n, bool write, int ms, bool *ready) {
+#ifdef _WIN32
+    fd_set a, e;
+    FD_ZERO(&a);
+    FD_ZERO(&e);
+    for (int i = 0; i < n; i++)
+        if (s[i] != BADSOCK) {
+            FD_SET(s[i], &a);
+            FD_SET(s[i], &e);
+        }
+    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+    int k = select(0, write ? NULL : &a, write ? &a : NULL, write ? &e : NULL, &tv);
+    for (int i = 0; i < n; i++) ready[i] = k > 0 && s[i] != BADSOCK && FD_ISSET(s[i], &a);
+#else
+    struct pollfd p[4];
+    if (n > 4) n = 4;
+    for (int i = 0; i < n; i++) p[i].fd = s[i] != BADSOCK ? s[i] : -1, p[i].events = write ? POLLOUT : POLLIN, p[i].revents = 0;
+    int k = poll(p, (nfds_t)n, ms);
+    for (int i = 0; i < n; i++) ready[i] = k > 0 && (p[i].revents & (write ? POLLOUT | POLLERR | POLLHUP : POLLIN | POLLERR | POLLHUP));
+#endif
+    return k;
+}
+static bool hwait1(hsock s, bool write, int ms) {
+    bool r;
+    return hwait(&s, 1, write, ms, &r) > 0 && r;
+}
+
+// A link's socket sends (its writer thread, link_writer): a send that can't go on for LINK_SEND_MS ends the link (the
+// other end stopped reading: its receive window shut). The big buffer keeps a real player's short stall (Wi-Fi, a hitch)
+// from ever blocking one.
+#define LINK_SEND_MS 2000
+#define LINK_SNDBUF  (1 << 20)
+static void hset_link_send(hsock s) {
+#ifdef _WIN32
+    DWORD v = LINK_SEND_MS;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&v, sizeof v);
+#else
+    struct timeval tv = {LINK_SEND_MS / 1000, (LINK_SEND_MS % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+    int b = LINK_SNDBUF;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&b, sizeof b);
+}
+
 // ---- SDK structures (bytes)
 #define NETINFO_SIZE 0x480
 enum {
@@ -112,12 +161,13 @@ enum { DR_NONE, DR_BY_USER, DR_BY_SYSTEM, DR_DESTROYED_BY_USER, DR_DESTROYED_BY_
 #define R_TOO_MANY_PLAYERS LDN_RESULT(144)
 
 // ---- link protocol
-// Version 4 plays with 3: the link frames are the same (4 adds only what the hub server does: session codes, join by
-// code, friends), so a host takes a hello of either, a LAN probe of either is answered in its own version, and a
+// Versions 5 and 4 play with 3: the link frames are the same (4 adds only what the hub server does: session codes,
+// join by code, friends; 5 mod lists: an F_AUX message in the hub, which older games pass over, and the host's list
+// with its listing), so a host takes a hello of any of them, a LAN probe of any is answered in its own version, and a
 // station says to each host the version that host speaks (from the hub server's list; 3 for a host found on the LAN
-// or by address, which every host of 3 or 4 takes). The hub server lists 3 and 4 together.
+// or by address, which every host of 3 to 5 takes). The hub server lists 3 to 5 together.
 #define PROTO_MAGIC "MHGL"
-#define PROTO_VERSION 4
+#define PROTO_VERSION 5
 #define PROTO_MIN 3
 static bool link_version_ok(uint16_t v) { return v >= PROTO_MIN && v <= PROTO_VERSION; }
 enum { F_HELLO = 1, F_INFO, F_WELCOME, F_REFUSE, F_PACKET, F_DESTROY, F_AUX };  // F_AUX: the port's own messages (emsync.c, hle/hpscale.c)
@@ -129,7 +179,7 @@ typedef struct {
     uint8_t mac[6];
     char name[0x21];
     uint8_t pad2[3];
-    uint8_t account[8];  // (0.21.8+: the player's account id, for an autokick's ban; older hosts read the bytes before)
+    uint8_t account[8];  // (0.21.8+: the player's id for an autokick's ban, ldn_ban_id; older hosts read the bytes before)
 } Hello;
 #define HELLO_OLD_SIZE offsetof(Hello, account)
 #define MAX_FRAME (0x10000 + 64)
@@ -172,9 +222,14 @@ typedef struct { char magic[4]; uint32_t token; uint8_t kind, flags, pad[2]; } U
 #define LOBBY_PROTO 1
 #define LOBBY_PORT 39510
 #define LOBBY_HEADER 24
-enum { S_LIST = 1, S_HOST, S_ATTACH, S_JOIN, S_UPDATE, S_PING, S_FIND, S_PRESENCE, S_HUBS = 16, S_HOSTED, S_INCOMING,
-       S_SPLICED, S_ERROR, S_HUBS4, S_FRIENDS };
+enum { S_LIST = 1, S_HOST, S_ATTACH, S_JOIN, S_UPDATE, S_PING, S_FIND, S_PRESENCE, S_MODS, S_HUBS = 16, S_HOSTED,
+       S_INCOMING, S_SPLICED, S_ERROR, S_HUBS4, S_FRIENDS, S_HUBS5 };
 enum { SE_NOT_FOUND = 1, SE_NO_ANSWER, SE_BUSY, SE_VERSION, SE_BAD_REQUEST, SE_CODE_TAKEN };
+// Mod lists (link version 5, modlist.h): a host's HOST carries its list after the code (u16 n, list); a server that
+// keeps lists ends its HOSTED with flags, HOSTED_MODS set, and only then does the host send S_MODS (u16 n, list) when
+// its list changes (an older server would end the listing on a frame it doesn't know). LIST and FIND answer S_HUBS5:
+// S_HUBS4's entries, each followed by u16 n and its host's list.
+#define HOSTED_MODS 1
 // Session codes (link version 4): 8 characters of Crockford's base 32 that a host picks for its network and sends
 // with its HOST; the hub server finds the hub by it (FIND) and lets a player join with it from any room. Friend codes:
 // the first 10 bytes of SHA-256("MHGURecomp friend:" + this install's secret), shown as 16 of the same characters.
@@ -186,8 +241,16 @@ enum { SE_NOT_FOUND = 1, SE_NO_ANSWER, SE_BUSY, SE_VERSION, SE_BAD_REQUEST, SE_C
 #define RELAY_MAGIC "MHGR"
 #define RELAY_PREFIX 16  // magic, u32 pair, u64 secret
 
+typedef struct OutFrame { struct OutFrame *next; uint32_t len; uint8_t data[]; } OutFrame;
 typedef struct {
     hsock s;
+    // Sends (link_send): frames go into a queue that the link's own writer thread sends, so no other thread (the game's,
+    // one holding L.mu) ever waits on a socket that the other end reads slowly or not at all.
+    OutFrame *q_head, *q_tail;
+    uint32_t q_bytes;
+    pthread_t wth;
+    bool has_writer, w_flush;
+    volatile bool w_done;
     pthread_t th;
     bool alive, has_thread;
     uint32_t ip;
@@ -206,10 +269,14 @@ typedef struct {
     int p_good;                   // station: direct hello answers in a row (DIRECT_REUP after a fall)
     bool p_ever, p_noanswer_said, p_nopunch_said;  // (for the log)
     uint64_t born_ns, q_since, p_since, next_query, next_punch;  // (the UDP thread's timers)
+    bool send_failed;             // a send failed or timed out (LINK_SEND_MS): shut down, its reader closes it
     // host side: who the station is, for an autokick (see "Autokick")
-    uint8_t game_slot;            // the game's player slot its messages say it has, + 1 (0: not known)
-    uint8_t account[8];          // from its hello (all zeros: an older build)
-    pthread_mutex_t wmu;  // Initialized once. Hold it while writing, closing or resetting the link.
+    uint8_t game_slot;            // the game's player slot its messages say it has, + 1 (0: not known; see aux_from)
+    bool claim_refused;           // it said it is a slot another link holds (aux_from)
+    bool aux_dropped;             // (for the log: one of its messages was dropped)
+    uint8_t account[8], mac[6];   // from its hello (account all zeros: an older build)
+    pthread_mutex_t wmu;  // The send queue and alive. Keep both synchronization objects across resets.
+    pthread_cond_t wcv;   // The writer waits here for frames.
 } Link;
 
 static struct {
@@ -248,10 +315,11 @@ static struct {
     volatile bool code_listed;       // the hub server took it (an older server lists the hub without one)
     char joined_code[CODE_LEN + 1];  // station: the session code of the hub joined through the hub server ("": none known)
 } L = {.mu = PTHREAD_MUTEX_INITIALIZER, .listen_s = BADSOCK, .disc_s = BADSOCK, .us = BADSOCK,
-       .nodes = {[0 ... MAX_NODES - 1] = {.wmu = PTHREAD_MUTEX_INITIALIZER}}, .up = {.wmu = PTHREAD_MUTEX_INITIALIZER}};
+       .nodes = {[0 ... MAX_NODES - 1] = {.wmu = PTHREAD_MUTEX_INITIALIZER, .wcv = PTHREAD_COND_INITIALIZER}},
+       .up = {.wmu = PTHREAD_MUTEX_INITIALIZER, .wcv = PTHREAD_COND_INITIALIZER}};
 
 static void link_reset(Link *l) {
-    // Recreating a network must keep the mutex and its Windows event alive.
+    // Recreating a network must keep the mutex and condition variable alive.
     pthread_mutex_lock(&l->wmu);
     memset(l, 0, offsetof(Link, wmu));
     pthread_mutex_unlock(&l->wmu);
@@ -259,11 +327,15 @@ static void link_reset(Link *l) {
 
 // Autokick (below, at Reject)
 #define AK_REFUSE_TAG 0x4B43494Bu  // "KICK": after F_REFUSE's result, an autokick's ban (then u32 its seconds left)
-static void ak_heard(Link *l, const uint8_t *m, int n);
+static bool aux_from(Link *l, int self, const uint8_t *m, int n);
 static bool ak_relayed(const uint8_t *m, int n);
 static void ak_received(const uint8_t *m, int n);
 static uint32_t ak_banned(const uint8_t *account, const uint8_t *mac);
+static uint64_t ldn_ban_id(void);
 static void ak_refused(const uint8_t *buf, int n);
+// Mod lists in the hub (below, "mod lists in the hub")
+static bool mods_from(const Link *l, const uint8_t *m, int n);
+static void mods_aux_received(const uint8_t *m, uint32_t len);
 
 // Scan results: where each found network's host is (hub: on the hub server at addr, 0: the host's own address).
 // ver: the link version to say to its host; code: its session code (hub server, version 4), "" when not known.
@@ -409,9 +481,81 @@ static bool frame_send(hsock s, uint8_t type, const void *a, uint32_t alen, cons
     h[4] = type;
     return send_all(s, h, 5) && (!alen || send_all(s, a, alen)) && (!blen || send_all(s, b, blen));
 }
+// A link's frame into its send queue (never waits on the socket). More than LINK_QUEUE_MAX waiting: the other end has
+// stopped reading (a real player's stall clears long before), and the link ends: its reader sees the socket shut and
+// ends it. False: the link is down or ending.
+#define LINK_QUEUE_MAX (4u << 20)
+#define LINK_FLUSH_NS 1000000000ull  // link_close_flush: what's queued (a goodbye) gets this long to go out
+static void link_failed_locked(Link *l, const char *why) {
+    if (l->send_failed) return;
+    l->send_failed = true;
+    pthread_cond_signal(&l->wcv);
+    if (!l->alive) return;  // (link_close's own shutdown)
+    shutdown(l->s, 2);
+    LOG("[ldn] can't send to %s (%s): connection closed\n", ipstr(l->ip), why);
+}
 static bool link_send(Link *l, uint8_t type, const void *a, uint32_t alen, const void *b, uint32_t blen) {
+    uint32_t size = 1 + alen + blen;
     pthread_mutex_lock(&l->wmu);
-    bool ok = l->alive && frame_send(l->s, type, a, alen, b, blen);
+    bool ok = l->alive && l->has_writer && !l->send_failed;
+    if (ok && l->q_bytes + 4 + size > LINK_QUEUE_MAX) {
+        link_failed_locked(l, "it stopped reading: too much waiting to be sent");
+        ok = false;
+    }
+    OutFrame *f = ok ? malloc(sizeof *f + 4 + size) : NULL;
+    if (f) {
+        f->next = NULL, f->len = 4 + size;
+        memcpy(f->data, &size, 4);
+        f->data[4] = type;
+        if (alen) memcpy(f->data + 5, a, alen);
+        if (blen) memcpy(f->data + 5 + alen, b, blen);
+        if (l->q_tail) l->q_tail->next = f; else l->q_head = f;
+        l->q_tail = f;
+        l->q_bytes += f->len;
+        pthread_cond_signal(&l->wcv);
+    }
+    pthread_mutex_unlock(&l->wmu);
+    return f != NULL;
+}
+static void *link_writer(void *arg) {
+    Link *l = arg;
+    uint64_t flush_end = 0;
+    pthread_mutex_lock(&l->wmu);
+    for (;;) {
+        while (!l->q_head && l->alive && !l->send_failed) pthread_cond_wait(&l->wcv, &l->wmu);
+        if (!l->q_head || l->send_failed) break;
+        if (!l->alive) {  // (closing: only a flush sends what's left, and only so long)
+            uint64_t now = plat_now_ns();
+            if (!flush_end) flush_end = now + LINK_FLUSH_NS;
+            if (!l->w_flush || now >= flush_end) break;
+        }
+        OutFrame *f = l->q_head;
+        l->q_head = f->next;
+        if (!l->q_head) l->q_tail = NULL;
+        l->q_bytes -= f->len;
+        hsock s = l->s;
+        pthread_mutex_unlock(&l->wmu);
+        bool ok = send_all(s, f->data, f->len);  // (s stays open: only link_close closes it, after this thread ends)
+        free(f);
+        pthread_mutex_lock(&l->wmu);
+        if (!ok) link_failed_locked(l, io_fail);
+    }
+    while (l->q_head) {
+        OutFrame *f = l->q_head;
+        l->q_head = f->next;
+        free(f);
+    }
+    l->q_tail = NULL, l->q_bytes = 0;
+    l->w_done = true;
+    pthread_mutex_unlock(&l->wmu);
+    return NULL;
+}
+// The link is up (alive set, s open): its writer starts. False: none (the link can't send).
+static bool link_start_writer(Link *l) {
+    pthread_mutex_lock(&l->wmu);
+    l->q_head = l->q_tail = NULL, l->q_bytes = 0, l->w_flush = false, l->w_done = false;
+    l->has_writer = pthread_create(&l->wth, NULL, link_writer, l) == 0;
+    bool ok = l->has_writer;
     pthread_mutex_unlock(&l->wmu);
     return ok;
 }
@@ -427,31 +571,41 @@ static int frame_recv(hsock s, uint8_t *type, uint8_t *buf) {
     if (!recv_all(s, type, 1)) return -1;
     return recv_all(s, buf, size - 1) ? (int)size - 1 : -1;
 }
-static void link_close(Link *l) {  // (caller: not holding L.mu if l has a thread to join)
+// The link ends: its writer stops (flush: after what's queued went out, LINK_FLUSH_NS at most), then the socket closes,
+// which ends its reader. Only the call that finds it alive does this, so the socket is closed once, after the writer.
+static void link_close_how(Link *l, bool flush) {
     pthread_mutex_lock(&l->wmu);
-    if (l->alive) {
-        l->alive = false;
-        shutdown(l->s, 2);
-        hclose(l->s);
+    bool was = l->alive, writer = was && l->has_writer;
+    l->alive = false;
+    if (writer) {
+        l->has_writer = false, l->w_flush = flush;
+        if (!flush) shutdown(l->s, 2);  // (a send underway gives up at once)
+        pthread_cond_signal(&l->wcv);
     }
     pthread_mutex_unlock(&l->wmu);
+    if (!was) return;
+    if (writer) {
+        if (flush)  // (a send that hangs past the flush time: the shutdown ends it)
+            for (uint64_t end = plat_now_ns() + LINK_FLUSH_NS + 100000000ull; !l->w_done && plat_now_ns() < end;)
+                plat_sleep_until_ns(plat_now_ns() + 5000000);
+        shutdown(l->s, 2);
+        pthread_join(l->wth, NULL);
+    } else {
+        shutdown(l->s, 2);
+    }
+    hclose(l->s);
 }
+static void link_close(Link *l) { link_close_how(l, false); }
+static void link_close_flush(Link *l) { link_close_how(l, true); }
 
 static hsock connect_to(const struct sockaddr_in *a, int timeout_ms) {
     hsock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == BADSOCK) return BADSOCK;
     hset_nonblock(s, true);
     connect(s, (const struct sockaddr *)a, sizeof *a);
-    fd_set w, e;
-    FD_ZERO(&w);
-    FD_ZERO(&e);
-    FD_SET(s, &w);
-    FD_SET(s, &e);
-    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     int err = 1;
     socklen_t el = sizeof err;
-    if (select((int)s + 1, NULL, &w, &e, &tv) <= 0 || !FD_ISSET(s, &w) ||
-        getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) || err) {
+    if (!hwait1(s, true, timeout_ms) || getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &el) || err) {
         hclose(s);
         return BADSOCK;
     }
@@ -700,7 +854,7 @@ static Hello make_hello(bool scan_only, const uint8_t *user_name, uint16_t versi
     memcpy(h.mac, L.mac, 6);
     if (user_name) memcpy(h.name, user_name, 0x20);
     if (!scan_only) {
-        uint64_t a = ldn_account_id();
+        uint64_t a = ldn_ban_id();
         memcpy(h.account, &a, 8);
     }
     return h;
@@ -880,7 +1034,67 @@ static void push_info_locked(int except) {  // to every station (and the hub ser
 }
 
 // A station's connection: accepted here, or opened to the hub server for a player it announced (relay_pair != 0).
-typedef struct { hsock s; struct sockaddr_in from; uint32_t relay_pair; uint64_t relay_secret; } Accepted;
+typedef struct { hsock s; struct sockaddr_in from; uint32_t relay_pair; uint64_t relay_secret; int pend; } Accepted;
+
+// Connections that haven't said their hello yet (it may take 5 s): at most PENDING_MAX, PENDING_PER_ADDR of them from
+// one address (connections through the hub server count only toward the first: each is a player it announced, all from
+// its address). Anyone can connect to a host's port, and each connection held a socket and a thread until it timed out,
+// with no limit. False: refuse this one (closed at once).
+#define PENDING_MAX 16
+#define PENDING_PER_ADDR 4
+static pthread_mutex_t pend_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { bool used, relayed; uint32_t addr; } pend[PENDING_MAX];
+static bool pending_take(Accepted *a) {
+    a->pend = -1;
+    bool relayed = a->relay_pair != 0;
+    int same = 0, at = -1;
+    pthread_mutex_lock(&pend_mu);
+    for (int i = 0; i < PENDING_MAX; i++) {
+        if (!pend[i].used) { if (at < 0) at = i; continue; }
+        same += !relayed && !pend[i].relayed && pend[i].addr == a->from.sin_addr.s_addr;
+    }
+    if (at >= 0 && same < PENDING_PER_ADDR) pend[at].used = true, pend[at].relayed = relayed, pend[at].addr = a->from.sin_addr.s_addr, a->pend = at;
+    pthread_mutex_unlock(&pend_mu);
+    if (a->pend < 0) {
+        static uint64_t said;
+        uint64_t now = plat_now_ns();
+        if (now - said > 10000000000ull) {
+            said = now;
+            LOG("[ldn] a connection from %s refused: %s connections waiting for their hello\n",
+                ipstr(ntohl(a->from.sin_addr.s_addr)), at < 0 ? "too many" : "too many of its");
+        }
+    }
+    return a->pend >= 0;
+}
+static void pending_give(Accepted *a) {
+    if (a->pend < 0) return;
+    pthread_mutex_lock(&pend_mu);
+    pend[a->pend].used = false;
+    pthread_mutex_unlock(&pend_mu);
+    a->pend = -1;
+}
+
+// A connection's first frame, its hello: small, and all of it within HELLO_MS (a timeout per recv alone let a
+// connection that sends a byte now and then hold its place for ever). -1: none.
+#define HELLO_MS 5000
+#define HELLO_MAX 256
+static int hello_recv(hsock s, uint8_t *type, uint8_t *buf) {
+    uint64_t end = plat_now_ns() + HELLO_MS * 1000000ull;
+    uint8_t h[5];
+    uint32_t got = 0, size = 0;
+    for (;;) {
+        uint32_t want = got < 5 ? 5 : 4 + size;
+        if (got == 5 && (size < 1 || size > HELLO_MAX)) return -1;
+        if (got == want) break;
+        uint64_t now = plat_now_ns();
+        if (now >= end || !hwait1(s, false, (int)((end - now) / 1000000) + 1)) return -1;
+        int k = got < 5 ? recv(s, (char *)h + got, (int)(5 - got), 0) : recv(s, (char *)buf + (got - 5), (int)(want - got), 0);
+        if (k <= 0) return -1;
+        got += (uint32_t)k;
+        if (got == 5) memcpy(&size, h, 4), *type = h[4];
+    }
+    return (int)size - 1;
+}
 
 static void *station_thread(void *arg) {
     Accepted acc = *(Accepted *)arg;
@@ -888,7 +1102,9 @@ static void *station_thread(void *arg) {
     static __thread uint8_t buf[MAX_FRAME];
     uint8_t type;
     hset_timeout(acc.s, 5000);
-    int n = frame_recv(acc.s, &type, buf);
+    hset_link_send(acc.s);
+    int n = hello_recv(acc.s, &type, buf);
+    pending_give(&acc);
     Hello h = {0};
     if (n < (int)HELLO_OLD_SIZE || type != F_HELLO) { hclose(acc.s); return NULL; }
     memcpy(&h, buf, n < (int)sizeof h ? (size_t)n : sizeof h);
@@ -909,8 +1125,10 @@ static void *station_thread(void *arg) {
         return NULL;
     }
     uint32_t refuse = 0, banned = ak_banned(h.account, h.mac);
+    bool same_mac = !memcmp(h.mac, L.mac, 6);  // (MACs are random for each network session: the same one twice is a copy)
+    for (int i = 1; i < MAX_NODES; i++) same_mac |= L.nodes[i].alive && !memcmp(h.mac, L.nodes[i].mac, 6);
     int slot = 0;
-    if (banned) refuse = R_CONNECT_REJECTED;
+    if (banned || same_mac) refuse = R_CONNECT_REJECTED;
     else if (h.lcv < L.lcv) refuse = R_VERSION_TOO_LOW;
     else if (h.lcv > L.lcv) refuse = R_VERSION_TOO_HIGH;
     else if (L.accept_policy == 1) refuse = R_CONNECT_REJECTED;  // RejectAll
@@ -925,7 +1143,7 @@ static void *station_thread(void *arg) {
         frame_send(acc.s, F_REFUSE, why, banned ? sizeof why : 4, NULL, 0);
         hclose(acc.s);
         LOG("[ldn] refused a player%s (result %#x%s)\n", acc.relay_pair ? " through the hub server" : "", refuse,
-            banned ? ": autokicked from this hub a moment ago" : "");
+            banned ? ": autokicked from this hub a moment ago" : same_mac ? ": its MAC address is already in the hub" : "");
         return NULL;
     }
     Link *l = &L.nodes[slot];
@@ -934,8 +1152,14 @@ static void *station_thread(void *arg) {
     l->token = arc4random() | 1, l->udp_up = false, l->udp_rx_ns = 0;
     l->relay_pair = acc.relay_pair, l->relay_secret = acc.relay_secret;
     l->uaddr = acc.from;  // (relayed: the server, whose UDP port is its TCP port)
-    l->game_slot = 0;
-    memcpy(l->account, h.account, sizeof l->account);
+    l->game_slot = 0, l->claim_refused = false, l->aux_dropped = false, l->send_failed = false;
+    if (!link_start_writer(l)) {
+        l->alive = l->has_thread = false;
+        pthread_mutex_unlock(&L.mu);
+        hclose(acc.s);
+        return NULL;
+    }
+    memcpy(l->account, h.account, 8), memcpy(l->mac, h.mac, 6);
     direct_reset(l, config_live_ldn_direct());
     if (l->relay_pair && L.disc_s != BADSOCK) relay_register(L.disc_s, l);
     uint8_t *nd = node_at(L.info, slot);
@@ -966,13 +1190,12 @@ static void *station_thread(void *arg) {
             pkt_count(pkt_rx, PATH_TCP);
             link_received(slot, &p, buf + sizeof p, (uint32_t)n - sizeof p);
         } else if (type == F_AUX && n > 0) {  // to the host's own game and on to the other stations
-            if (buf[0] == LDN_AUX_HP_SCALE) continue;  // HP scale is sent by the host only
-            ak_heard(l, buf, n);
-            if (!ak_relayed(buf, n)) continue;
+            if (!aux_from(l, slot, buf, n) || !ak_relayed(buf, n)) continue;
             emsync_aux_received(buf, (uint32_t)n);
             hitsync_aux_received(buf, (uint32_t)n);
             partsync_aux_received(buf, (uint32_t)n);
             friends_aux_received(buf, (uint32_t)n);
+            mods_aux_received(buf, (uint32_t)n);
             for (int i = 1; i < MAX_NODES; i++)
                 if (i != slot && L.nodes[i].alive) link_send(&L.nodes[i], F_AUX, buf, (uint32_t)n, NULL, 0);
         }
@@ -992,6 +1215,37 @@ static void *station_thread(void *arg) {
     vsock_peer_gone(l->ip);
     signal_change();
     return NULL;
+}
+
+// LAN discovery probes: the answer (8 + NETINFO_SIZE bytes) is ~190 times the smallest probe, and UDP goes back to
+// whatever source address the datagram claims, so the port players forward could be made to send traffic at someone
+// else, unasked. Answers are rate-limited: PROBE_BURST to an address, then one every PROBE_EVERY_NS, and PROBE_ALL a
+// second in all (a search asks once per scan, Hunter Search every 10 s or so). Host thread only.
+#define PROBE_BURST 4
+#define PROBE_EVERY_NS 500000000ull
+#define PROBE_ALL 32
+#define PROBE_ADDRS 64
+static bool probe_answer_ok(const struct sockaddr_in *from, uint64_t now) {
+    static struct { uint32_t addr; uint64_t free_at; } t[PROBE_ADDRS];  // free_at: when its bucket is full again
+    static uint64_t second;
+    static int in_second;
+    static uint64_t said;
+    if (now - second >= 1000000000ull) second = now, in_second = 0;
+    uint32_t a = from->sin_addr.s_addr;
+    int at = 0;
+    for (int i = 0; i < PROBE_ADDRS; i++) {
+        if (t[i].addr == a && t[i].free_at) { at = i; break; }
+        if (t[i].free_at < t[at].free_at) at = i;  // (else the one longest full, or never used)
+    }
+    if (t[at].addr != a || t[at].free_at < now) t[at].addr = a, t[at].free_at = now;
+    uint64_t next = t[at].free_at + PROBE_EVERY_NS;
+    bool ok = in_second < PROBE_ALL && next <= now + PROBE_BURST * PROBE_EVERY_NS;
+    if (ok) t[at].free_at = next, in_second++;
+    else if (now - said >= 10000000000ull) {
+        said = now;
+        LOG("[ldn] LAN search probes from %s and others come too fast: not all answered\n", ipstr(ntohl(a)));
+    }
+    return ok;
 }
 
 // Accepts stations and answers LAN discovery probes until the listening sockets close.
@@ -1025,24 +1279,25 @@ static void *host_thread(void *arg) {
                 udp_send(ds, &l->paddr, l, false, U_PUNCH, 0, NULL, NULL, 0);
             }
         }
-        fd_set r;
-        FD_ZERO(&r);
-        FD_SET(ls, &r);
-        if (ds != BADSOCK) FD_SET(ds, &r);
-        struct timeval tv = {0, 100000};
-        int k = select((int)(ls > ds || ds == BADSOCK ? ls : ds) + 1, &r, NULL, NULL, &tv);
+        hsock w[2] = {ls, ds};
+        bool r[2];
+        int k = hwait(w, 2, false, 100, r);
         if (!L.hosting) break;
         if (k <= 0) continue;
-        if (FD_ISSET(ls, &r)) {
+        if (r[0]) {
             Accepted *a = calloc(1, sizeof *a);
             socklen_t al = sizeof a->from;
             a->s = accept(ls, (struct sockaddr *)&a->from, &al);
             if (a->s == BADSOCK) { free(a); continue; }
+            if (!pending_take(a)) {
+                hclose(a->s), free(a);
+                continue;
+            }
             int one = 1;
             setsockopt(a->s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-            if (!spawn(station_thread, a)) { hclose(a->s); free(a); }
+            if (!spawn(station_thread, a)) { pending_give(a), hclose(a->s), free(a); }
         }
-        if (ds != BADSOCK && FD_ISSET(ds, &r)) {
+        if (r[1]) {
             static uint8_t probe[RELAY_PREFIX + sizeof(UHdr) + sizeof(VPacket) + UDP_MAX_PAYLOAD];
             struct sockaddr_in from;
             socklen_t fl = sizeof from;
@@ -1112,7 +1367,7 @@ static void *host_thread(void *arg) {
                 }
                 continue;
             }
-            if (n >= 6 && !memcmp(probe, PROTO_MAGIC, 4) && link_version_ok(rd16(probe + 4))) {
+            if (n >= 6 && !memcmp(probe, PROTO_MAGIC, 4) && link_version_ok(rd16(probe + 4)) && probe_answer_ok(&from, now)) {
                 uint8_t reply[8 + NETINFO_SIZE];
                 memcpy(reply, PROTO_MAGIC, 4);
                 wr16(reply + 4, rd16(probe + 4));  // (in the asker's version: a game of 3 drops any other)
@@ -1228,7 +1483,11 @@ static void hub_report(int what, const char *srv, int state, int ms, int hubs) {
     case HUB_UNREACHABLE: title = UI_TEXT("Can't reach the hub server %s"); break;
     case HUB_LOST: title = UI_TEXT("Lost the connection to the hub server %s"); break;
     case HUB_BUSY: title = UI_TEXT("The hub server %s is busy"); break;
-    case HUB_VERSION: title = UI_TEXT("The hub server %s runs another version"); break;
+    case HUB_VERSION:
+        title = UI_TEXT("The hub server %s runs another version");
+        if (!strcmp(srv, LDN_DEFAULT_SERVER))  // (kept current: a refusal there means this game is the old one)
+            title = UI_TEXT("The hub server %s runs another version, please update MHGURecomp");
+        break;
     case HUB_REFUSED: title = UI_TEXT("The hub server %s refused the request"); break;
     default: title = UI_TEXT("The hub server %s did not answer"); break;
     }
@@ -1277,6 +1536,10 @@ static void *lobby_attach_thread(void *arg) {
     }
     Accepted *a = calloc(1, sizeof *a);
     a->s = s, a->from = t.addr, a->relay_pair = rd32(buf), a->relay_secret = rd64(buf + 4);
+    if (!pending_take(a)) {
+        hclose(s), free(a);
+        return NULL;
+    }
     return station_thread(a);
 }
 
@@ -1286,10 +1549,18 @@ static void code_new(char *out) {
     out[CODE_LEN] = 0;
 }
 
+static uint64_t blob_sig(const uint8_t *b, uint32_t n) {  // (FNV-1a: has a list changed)
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
 static void *lobby_thread(void *arg) {
     uint32_t gen = (uint32_t)(uintptr_t)arg;
     static __thread uint8_t buf[MAX_FRAME];
-    uint8_t req[LOBBY_HEADER + NETINFO_SIZE + CODE_LEN], type = 0;
+    enum { AT_CODE = LOBBY_HEADER + NETINFO_SIZE, AT_MODS = AT_CODE + CODE_LEN };
+    uint8_t req[AT_MODS + 2 + MODLIST_HUB_MAX];
+    uint8_t type = 0;
     bool with_code = true;  // false: the server is older than version 4 (it took the HOST only without a code)
     int taken = 0;          // codes refused as taken in a row (a new one is tried at once, 3 times)
     while (lobby_gen == gen) {
@@ -1318,14 +1589,18 @@ static void *lobby_thread(void *arg) {
             break;
         }
         memcpy(req + LOBBY_HEADER, L.info, NETINFO_SIZE);
-        memcpy(req + LOBBY_HEADER + NETINFO_SIZE, L.code, CODE_LEN);
+        memcpy(req + AT_CODE, L.code, CODE_LEN);
         bool coded = with_code && L.code[0];
         L.lobby_dirty = false;
         pthread_mutex_unlock(&L.mu);
+        // (version 5: our mod list after the code, cut to what the server keeps; a server older than 5 ignores it)
+        uint32_t nmods = coded ? modlist_build(req + AT_MODS + 2, MODLIST_HUB_MAX) : 0;
+        wr16(req + AT_MODS, (uint16_t)nmods);
+        uint64_t mods_sig = blob_sig(req + AT_MODS + 2, nmods), mods_check = 0;
         hset_timeout(s, 5000);
         int n = -1;
         uint64_t asked = plat_now_ns();
-        if (frame_send(s, S_HOST, req, coded ? sizeof req : sizeof req - CODE_LEN, NULL, 0)) n = frame_recv(s, &type, buf);
+        if (frame_send(s, S_HOST, req, coded ? AT_MODS + 2 + nmods : AT_CODE, NULL, 0)) n = frame_recv(s, &type, buf);
         if (n < 8 || type != S_HOSTED) {
             bool error = n >= 4 && type == S_ERROR;
             uint32_t code = error ? rd32(buf) : 0;
@@ -1348,9 +1623,10 @@ static void *lobby_thread(void *arg) {
             if (!lobby_wait(gen, 30000)) break;
             continue;
         }
-        LOG("[ldn] hub listed on the hub server %s: %s%s\n", srv,
+        bool srv_mods = coded && n >= 9 && (buf[8] & HOSTED_MODS);  // (the server keeps our mod list: S_MODS when it changes)
+        LOG("[ldn] hub listed on the hub server %s: %s%s%s\n", srv,
             keyed ? "players with the same matchmaking key see it" : "public, every player sees it",
-            coded ? ", with its session code" : "");
+            coded ? ", with its session code" : "", srv_mods ? " and our mod list" : "");
         L.code_listed = coded;
         taken = 0;
         friends_poke();
@@ -1370,12 +1646,20 @@ static void *lobby_thread(void *arg) {
                 if (!frame_send(s, S_PING, NULL, 0, NULL, 0)) break;
                 next_ping = now + LOBBY_PING_NS;
             }
+            if (srv_mods && now >= mods_check) {  // (once a second: has our list changed - cheats turned on or off)
+                mods_check = now + 1000000000ull;
+                uint8_t m[2 + MODLIST_HUB_MAX];
+                uint32_t k = modlist_build(m + 2, MODLIST_HUB_MAX);
+                uint64_t sig = blob_sig(m + 2, k);
+                if (sig != mods_sig) {
+                    wr16(m, (uint16_t)k);
+                    if (!frame_send(s, S_MODS, m, 2 + k, NULL, 0)) break;
+                    mods_sig = sig;
+                    LOG("[ldn] hub server %s: our mod list changed, sent again\n", srv);
+                }
+            }
             if (now - last_rx > 3 * LOBBY_PING_NS) break;
-            fd_set r;
-            FD_ZERO(&r);
-            FD_SET(s, &r);
-            struct timeval tv = {0, 200000};
-            if (select((int)s + 1, &r, NULL, NULL, &tv) <= 0) continue;
+            if (!hwait1(s, false, 200)) continue;
             if ((n = frame_recv(s, &type, buf)) < 0) break;
             last_rx = plat_now_ns();
             if (type == S_INCOMING && n >= 8) {
@@ -1423,20 +1707,67 @@ typedef struct {
     char why[136];  // HUB_NO_ANSWER: the address asked and what came instead (reply_why)
 } LobbyList;
 
-// A HUBS (u64 id, NetworkInfo each) or HUBS4 (u64 id, u16 link version, code[8], NetworkInfo) answer into r. A server
-// older than version 4 answers HUBS, of hubs of our version only.
+// The mod lists hosts sent the hub server with their listings (version 5), as the last answers had them: by hub
+// (session id and BSSID), for ldn_listed_mod_list. A hub listed again replaces its entry, else the oldest goes.
+#define LISTED_MODS_MAX (2 * LOBBY_LIST_MAX)
+static pthread_mutex_t listed_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint8_t key[22]; uint16_t len; uint8_t list[MODLIST_HUB_MAX]; uint64_t at; } listed_mods[LISTED_MODS_MAX];
+
+static void listed_mods_put(const uint8_t *info, const uint8_t *list, uint32_t len) {
+    uint8_t key[22];
+    memcpy(key, info + NI_SESSION_ID, 16), memcpy(key + 16, info + NI_BSSID, 6);
+    if (len > MODLIST_HUB_MAX) len = 0;  // (a server that keeps longer ones than ours: none)
+    pthread_mutex_lock(&listed_mu);
+    int slot = 0;
+    for (int i = 0; i < LISTED_MODS_MAX; i++) {
+        if (!memcmp(listed_mods[i].key, key, sizeof key)) { slot = i; break; }
+        if (listed_mods[i].at < listed_mods[slot].at) slot = i;
+    }
+    memcpy(listed_mods[slot].key, key, sizeof key);
+    listed_mods[slot].len = (uint16_t)len;
+    if (len) memcpy(listed_mods[slot].list, list, len);
+    listed_mods[slot].at = plat_now_ns();
+    pthread_mutex_unlock(&listed_mu);
+}
+
+uint32_t ldn_listed_mod_list(const uint8_t *netinfo, uint8_t *out, uint32_t max) {
+    uint8_t key[22];
+    memcpy(key, netinfo + NI_SESSION_ID, 16), memcpy(key + 16, netinfo + NI_BSSID, 6);
+    uint32_t len = 0;
+    pthread_mutex_lock(&listed_mu);
+    for (int i = 0; i < LISTED_MODS_MAX; i++)
+        if (listed_mods[i].at && !memcmp(listed_mods[i].key, key, sizeof key)) {
+            len = listed_mods[i].len;
+            memcpy(out, listed_mods[i].list, len < max ? len : max);
+            break;
+        }
+    pthread_mutex_unlock(&listed_mu);
+    return len;
+}
+
+// A HUBS (u64 id, NetworkInfo each), HUBS4 (u64 id, u16 link version, code[8], NetworkInfo) or HUBS5 (HUBS4's and
+// u16 n, the host's mod list[n]) answer into r. A server older than version 4 answers HUBS, of hubs of our version
+// only; one older than 5 HUBS4.
 static void lobby_hubs(const uint8_t *buf, int n, uint8_t type, LobbyList *r) {
-    const uint32_t entry = type == S_HUBS4 ? 8 + 2 + CODE_LEN + NETINFO_SIZE : 8 + NETINFO_SIZE;
-    uint32_t count = rd32(buf);
+    const bool v4 = type == S_HUBS4 || type == S_HUBS5, v5 = type == S_HUBS5;
+    const uint32_t entry = v4 ? 8 + 2 + CODE_LEN + NETINFO_SIZE : 8 + NETINFO_SIZE;
+    uint32_t count = rd32(buf), at = 4;
     r->n = 0;
-    for (uint32_t i = 0; i < count && r->n < LOBBY_LIST_MAX && 4 + (i + 1) * entry <= (uint32_t)n; i++) {
-        const uint8_t *e = buf + 4 + i * entry;
+    for (uint32_t i = 0; i < count && r->n < LOBBY_LIST_MAX && at + entry <= (uint32_t)n; i++) {
+        const uint8_t *e = buf + at, *mods = NULL;
+        uint32_t nmods = 0;
+        at += entry;
+        if (v5) {  // (its host's mod list; one cut short ends the answer)
+            if (at + 2 > (uint32_t)n || at + 2 + rd16(buf + at) > (uint32_t)n) break;
+            nmods = rd16(buf + at), mods = buf + at + 2;
+            at += 2 + nmods;
+        }
         // (the server lists the protocols it pools: one older than PROTO_MIN can't be played with; to one newer than
         // ours we say ours, and its host decides, as ours does for 3)
-        if (type == S_HUBS4 && rd16(e + 8) < PROTO_MIN) continue;
+        if (v4 && rd16(e + 8) < PROTO_MIN) continue;
         r->ids[r->n] = rd64(e);
         r->vers[r->n] = PROTO_VERSION, r->codes[r->n][0] = 0;
-        if (type == S_HUBS4) {
+        if (v4) {
             uint16_t v = rd16(e + 8);
             r->vers[r->n] = v > PROTO_VERSION ? PROTO_VERSION : v;
             char raw[CODE_LEN + 1];
@@ -1444,6 +1775,7 @@ static void lobby_hubs(const uint8_t *buf, int n, uint8_t type, LobbyList *r) {
             if (!raw[0] || strlen(raw) != CODE_LEN || !ldn_code_normalize(raw, r->codes[r->n])) r->codes[r->n][0] = 0;
             e += 2 + CODE_LEN;
         }
+        if (v5) listed_mods_put(e + 8, mods, nmods);
         memcpy(r->infos[r->n++], e + 8, NETINFO_SIZE);
     }
 }
@@ -1465,7 +1797,7 @@ static int lobby_list(const char *srv, const char *key, int connect_ms, LobbyLis
     r->ms = (int)((plat_now_ns() - asked) / 1000000);
     hclose(s);
     if (n >= 4 && type == S_ERROR) return lobby_state(rd32(buf));
-    if (n < 4 || (type != S_HUBS && type != S_HUBS4)) {
+    if (n < 4 || (type != S_HUBS && type != S_HUBS4 && type != S_HUBS5)) {
         snprintf(r->why, sizeof r->why, "at %s, %s", inet_ntoa(r->addr.sin_addr), reply_why(n, type, asked));
         return HUB_NO_ANSWER;
     }
@@ -1765,7 +2097,7 @@ static void *invite_thread(void *arg) {
             uint64_t asked = plat_now_ns();
             int n = frame_send(s, S_FIND, req, sizeof req, NULL, 0) ? frame_recv(s, &type, buf) : -1;
             hclose(s);
-            if (n >= 4 && type == S_HUBS4 && (r = malloc(sizeof *r))) {
+            if (n >= 4 && (type == S_HUBS4 || type == S_HUBS5) && (r = malloc(sizeof *r))) {
                 lobby_hubs(buf, n, type, r);
                 state = r->n == 1 && info_sane(r->infos[0]) ? LDN_INVITE_READY : LDN_INVITE_NOT_FOUND;
             } else if (n >= 4 && type == S_ERROR) {
@@ -2253,6 +2585,115 @@ void friends_aux_received(const void *data, uint32_t len) {
     pthread_mutex_unlock(&friends_mu);
 }
 
+// ---- mod lists in the hub (link version 5, modlist.h)
+// Each game of 5 tells the others in its hub which mods and cheat codes it runs: F_AUX MODS_MAGIC, u8 1, u8 0, u8 0,
+// u32 its address in the network, then its list (modlist.h, up to MODLIST_MAX bytes). Sent when the hub's players
+// change (a newcomer gets every list) and when the list changes (cheats turned on or off); not in crossplay (no F_AUX
+// there). Games older than 5 pass the message over. The host relays a station's list only with that station's own
+// address in it (nobody can speak for another player), and every game keeps the lists of the hunters in its hub until
+// they leave. What a game sends is its player's word: these show what players run, they prove nothing.
+#define MODS_MAGIC 0xECu  // aux message (emsync.c 0xE5 / 0xE9 / 0xEA, hpscale.c 0xE6, hitsync.c 0xE7, partsync.c 0xE8, friends 0xE9, autokick 0xEB)
+#define MODS_HEAD 8
+static pthread_mutex_t hmods_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t ip, len; uint8_t *list; } hmods[MAX_NODES];
+static int nhmods;
+
+static void hmods_drop_locked(int i) {
+    free(hmods[i].list);
+    memmove(&hmods[i], &hmods[i + 1], (size_t)(nhmods - i - 1) * sizeof hmods[0]);
+    nhmods--;
+}
+
+// Host: a station's list says the station's own address (else it isn't relayed or kept)
+static bool mods_from(const Link *l, const uint8_t *m, int n) {
+    return n < 1 || m[0] != MODS_MAGIC || (n >= MODS_HEAD && rd32(m + 4) == l->ip);
+}
+
+static void mods_aux_received(const uint8_t *m, uint32_t len) {
+    if (len < MODS_HEAD + MODLIST_HEADER || m[0] != MODS_MAGIC || m[1] != 1 || len > MODS_HEAD + MODLIST_MAX) return;
+    uint32_t ip = rd32(m + 4);
+    pthread_mutex_lock(&L.mu);
+    bool own = ip == L.own_ip;
+    pthread_mutex_unlock(&L.mu);
+    if (own) return;
+    uint8_t *copy = malloc(len - MODS_HEAD);
+    if (!copy) return;
+    memcpy(copy, m + MODS_HEAD, len - MODS_HEAD);
+    pthread_mutex_lock(&hmods_mu);
+    int i = 0;
+    while (i < nhmods && hmods[i].ip != ip) i++;
+    if (i == nhmods && nhmods == MAX_NODES) hmods_drop_locked(0), i--;  // (full: the oldest goes; the tick forgets the gone)
+    if (i == nhmods) {
+        nhmods++, hmods[i].list = NULL, hmods[i].len = 0;
+        LOG("[ldn] mod lists: %s in the hub sent theirs (%u bytes)\n", ipstr(ip), len - MODS_HEAD);
+    } else if (hmods[i].len != len - MODS_HEAD || memcmp(hmods[i].list, copy, len - MODS_HEAD)) {
+        LOG("[ldn] mod lists: %s in the hub sent a new one (%u bytes)\n", ipstr(ip), len - MODS_HEAD);
+    }
+    free(hmods[i].list);
+    hmods[i].ip = ip, hmods[i].len = len - MODS_HEAD, hmods[i].list = copy;
+    pthread_mutex_unlock(&hmods_mu);
+}
+
+int ldn_mod_list_ips(uint32_t *ips, int max) {
+    pthread_mutex_lock(&hmods_mu);
+    int n = 0;
+    for (; n < nhmods && n < max; n++) ips[n] = hmods[n].ip;
+    pthread_mutex_unlock(&hmods_mu);
+    return n;
+}
+
+uint32_t ldn_mod_list_of(uint32_t ip, uint8_t *out, uint32_t max) {
+    uint32_t len = 0;
+    pthread_mutex_lock(&hmods_mu);
+    for (int i = 0; i < nhmods; i++)
+        if (hmods[i].ip == ip) {
+            len = hmods[i].len;
+            memcpy(out, hmods[i].list, len < max ? len : max);
+            break;
+        }
+    pthread_mutex_unlock(&hmods_mu);
+    return len;
+}
+
+// Every second (the friends thread): forgets the lists of hunters who left, and sends ours when the hub's players or
+// our list changed.
+static void mods_tick(void) {
+    static uint64_t sig, list_sig;
+    static uint8_t m[MODS_HEAD + MODLIST_MAX];
+    bool up = ldn_net_up() && !ldn_crossplay() && !L.ryu && !L.room;
+    uint64_t s = 0;
+    uint32_t own = 0, ips[MAX_NODES] = {0};
+    int nips = 0;
+    if (up) {
+        pthread_mutex_lock(&L.mu);
+        own = L.own_ip;
+        for (int i = 0; i < MAX_NODES; i++) {
+            const uint8_t *nd = node_at(L.info, i);
+            if (!nd[NODE_CONNECTED]) continue;
+            ips[nips++] = rd32(nd + NODE_IP);
+            s = s * 1000003u + rd32(nd + NODE_IP);
+        }
+        pthread_mutex_unlock(&L.mu);
+        s = s * 31 + own;
+    }
+    pthread_mutex_lock(&hmods_mu);
+    for (int i = 0; i < nhmods;) {
+        bool in = false;
+        for (int k = 0; k < nips; k++) in |= ips[k] == hmods[i].ip && ips[k] != own;
+        if (in) i++;
+        else hmods_drop_locked(i);
+    }
+    pthread_mutex_unlock(&hmods_mu);
+    if (!up || nips < 2) { sig = 0; return; }
+    uint32_t n = modlist_build(m + MODS_HEAD, MODLIST_MAX);
+    uint64_t ls = blob_sig(m + MODS_HEAD, n);
+    if (s == sig && ls == list_sig) return;
+    sig = s, list_sig = ls;
+    m[0] = MODS_MAGIC, m[1] = 1, m[2] = 0, m[3] = 0;
+    wr32(m + 4, own);
+    ldn_send_aux(m, MODS_HEAD + n);
+}
+
 static void *friends_thread(void *arg) {
     (void)arg;
     static uint8_t buf[MAX_FRAME];
@@ -2270,6 +2711,7 @@ static void *friends_thread(void *arg) {
             pthread_cond_timedwait(&friends_cv, &friends_mu, &ts);
             pthread_mutex_unlock(&friends_mu);
             friends_hello_tick();  // (every second: the hub's hellos)
+            mods_tick();  // (and mod lists)
             pthread_mutex_lock(&friends_mu);
         }
         F.poked = false;
@@ -2689,6 +3131,30 @@ static uint64_t account_of(const uint8_t *id) {
     return v;
 }
 
+// The id a hello carries for an autokick's ban: from this install's friend secret, which never leaves it, so nobody
+// else can say it (the account id above comes from the friend code, which others see). 0.21.8 to 0.23.1 sent the account
+// id there: a host takes either as an id.
+static uint64_t ldn_ban_id(void) {
+    Sha256 s;
+    uint8_t d[32];
+    char hex[65];
+    pthread_mutex_lock(&friends_mu);
+    friends_load_locked();
+    sha256_init(&s);
+    sha256_update(&s, "MHGURecomp ban id:", 18);
+    sha256_update(&s, F.secret, FRIEND_SECRET);
+    pthread_mutex_unlock(&friends_mu);
+    sha256_hex(&s, hex);
+    for (int i = 0; i < 8; i++) {
+        unsigned b;
+        sscanf(hex + 2 * i, "%2x", &b);
+        d[i] = (uint8_t)b;
+    }
+    uint64_t v;
+    memcpy(&v, d, 8);
+    return v ? v : 1;
+}
+
 uint64_t ldn_account_id(void) {
     pthread_mutex_lock(&friends_mu);
     friends_load_locked();
@@ -2765,7 +3231,7 @@ static void host_stop(uint32_t reason) {  // (caller: not holding L.mu)
     for (int i = 1; i < MAX_NODES; i++) {
         Link *l = &L.nodes[i];
         if (l->alive) link_send(l, F_DESTROY, &reason, 4, NULL, 0);
-        link_close(l);
+        link_close_flush(l);
     }
     for (int i = 1; i < MAX_NODES; i++)  // (their threads see the closed sockets and end)
         for (int t = 0; t < 200 && L.nodes[i].has_thread; t++) plat_sleep_until_ns(plat_now_ns() + 5000000);
@@ -2797,6 +3263,7 @@ static void *uplink_thread(void *arg) {
             hitsync_aux_received(buf, (uint32_t)n);
             partsync_aux_received(buf, (uint32_t)n);
             friends_aux_received(buf, (uint32_t)n);
+            mods_aux_received(buf, (uint32_t)n);
         }
     }
     L.uth_run = false;
@@ -2967,12 +3434,7 @@ static int discover(uint8_t (*infos)[NETINFO_SIZE], struct sockaddr_in *addrs, i
     sendto(u, (const char *)probe, sizeof probe, 0, (struct sockaddr *)&to, sizeof to);
     uint64_t end = plat_now_ns() + 400000000ull;
     for (uint64_t now; (now = plat_now_ns()) < end && n < max;) {
-        fd_set r;
-        FD_ZERO(&r);
-        FD_SET(u, &r);
-        uint64_t left = (end - now) / 1000;
-        struct timeval tv = {(long)(left / 1000000), (long)(left % 1000000)};
-        if (select((int)u + 1, &r, NULL, NULL, &tv) <= 0) break;
+        if (!hwait1(u, false, (int)((end - now) / 1000000) + 1)) break;
         struct sockaddr_in from;
         socklen_t fl = sizeof from;
         int k = recvfrom(u, (char *)buf, MAX_FRAME, 0, (struct sockaddr *)&from, &fl);
@@ -3578,7 +4040,7 @@ static void reject_ip(uint32_t ip, uint32_t token) {
         Link *link = &L.nodes[i];
         if (link->alive && link->ip == ip && (!token || link->token == token)) {
             link_send(link, F_DESTROY, &r, 4, NULL, 0);
-            link_close(link);
+            link_close_flush(link);
         }
     }
     pthread_mutex_unlock(&L.mu);
@@ -3598,8 +4060,11 @@ HLE_FUNC("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", ldn_reject) { NTRACE(); LDN_CAL
 // session of the game: older builds), with AK_REFUSE_TAG so a newer game says why. Crossplay hubs have no F_AUX (no
 // notice) and no hello of ours: a banned MAC that gets in is sent away again.
 // Which link is the hunter's (hitsync.c knows its player slot): every game in our hub says its own (AK_MEMBER, every
-// AK_MEMBER_NS; older builds' lag compensation Hello says it too). A slot nobody claims belongs to the one station that
-// claims none, if just one doesn't; a slot two stations claim, or no way to tell: no kick (logged).
+// AK_MEMBER_NS; older builds' lag compensation Hello says it too; aux_from keeps the first for good). A slot nobody
+// claims belongs to the one station that claims none, if just one doesn't and it never said another's slot; a slot two
+// stations claim, or no way to tell: no kick (logged). The id in the hello is made from the player's own secret
+// (ldn_ban_id), which no one else can know: the friend code's account id, which anyone in a hub could work out, let a
+// player kicked while saying another's get that one refused.
 #define AK_MAGIC      0xEBu  // aux message (emsync.c 0xE5 / 0xE9 / 0xEA, hpscale.c 0xE6, hitsync.c 0xE7, partsync.c 0xE8, friends 0xE9)
 enum { AK_MEMBER = 1, AK_KICKED };  // u8 magic, u8 kind, u8 (member: its player slot; kicked: minutes until it may join)
 #define AK_MEMBER_NS  2000000000ull
@@ -3623,13 +4088,75 @@ static bool all_zero(const uint8_t *a, size_t n) {
     return true;
 }
 
-// Host: an F_AUX message from that station (before it's relayed): the player slot it says it has.
-static void ak_heard(Link *l, const uint8_t *m, int n) {
-    if (n < 3 || m[2] >= 4 ||
-        !((m[0] == AK_MAGIC && m[1] == AK_MEMBER) || (m[0] == HITSYNC_HELLO && m[1] == 0 && n >= 4))) return;
-    pthread_mutex_lock(&L.mu);
-    l->game_slot = (uint8_t)(m[2] + 1);
-    pthread_mutex_unlock(&L.mu);
+static volatile int ak_own_slot = -1;  // the host's own game's player slot (ldn_autokick_tick; -1: not known)
+
+// The player slot an F_AUX message speaks for (-1: none): emsync.c's claims, latches and flood caps (a friend hello is
+// 0xE9 too, and longer than a cap), hitsync.c's hellos and reports, partsync.c's parts, our AK_MEMBER.
+static int aux_slot(const uint8_t *m, int n) {
+    if (n < 3) return -1;
+    switch (m[0]) {
+    case 0xE5: case 0xEA: return m[1];
+    case 0xE9: return n == 6 ? m[1] : -1;
+    case HITSYNC_HELLO: case 0xE8: return m[2];
+    case AK_MAGIC: return m[1] == AK_MEMBER ? m[2] : -1;
+    }
+    return -1;
+}
+
+// Host, in the Hub: does our game have a hunter in that player slot? (Elsewhere it shows only its quest's: true.) The
+// Hub's own players are all there (autokick polls them), and a game that has just joined is there before it says its
+// slot (its game had to be given one by ours).
+#define G_GAMECONTROL 0x1a8ca48u  // sGameControl *: +0x4c the town type (0 the Hub, 7 the Hub of local play)
+#define G_SPLAYER     0x1a85b58u  // sPlayer *: +0x1c the four player slots' hunters
+static bool slot_seen(int s) {
+    uint32_t gc = LD32(G_GAMECONTROL), sp = LD32(G_SPLAYER), town = gc && !(gc & 3) ? LD8(gc + 0x4c) : 0xff;
+    if ((town != 0 && town != 7) || !sp || (sp & 3)) return true;
+    return LD32(sp + 0x1c + 4u * (uint32_t)s) != 0;
+}
+
+// Host: may that station's F_AUX message go to our game and on to the others? The host passes every station's
+// messages on, and each game takes them as from the slot or address they name, so a station speaks for its own hunter
+// only: messages for a slot other than its link's are dropped (a forged lag compensation report would hit another
+// hunter's monster, in any quest of the hub). A link gets its slot once, for good, from the first message that says
+// who it is (AK_MEMBER every AK_MEMBER_NS, the lag compensation Hello) or, from an older build that sends neither, has
+// a slot; only a slot no other link has, that isn't our own (a game that has just joined can say its offline slot, 0,
+// for a moment) and, while our game is in the Hub, that has a hunter there (slot_seen). It never moves: a station
+// could take a newcomer's slot before the newcomer said it, or move to an empty one and leave its own with nobody
+// answering for it (an autokick of that slot then had nobody to kick, or the wrong one). A who-it-is message for a
+// slot another link holds marks the link (claim_refused): two say the same slot, so neither is kicked by elimination.
+// Friend hellos and mod lists must carry the station's own address, and the Monster HP settings (hpscale.c 0xE6) are
+// the host's alone.
+static bool aux_from(Link *l, int self, const uint8_t *m, int n) {
+    bool ok = true, moved = false;
+    int s = aux_slot(m, n);
+    if (m[0] == LDN_AUX_HP_SCALE) ok = false;
+    else if (m[0] == FRIEND_MAGIC && n > 6) ok = n >= 8 && rd32(m + 4) == l->ip;
+    else if (!mods_from(l, m, n)) ok = false;
+    else if (s > 3) ok = false;
+    else if (s >= 0) {
+        bool who = (m[0] == AK_MAGIC && m[1] == AK_MEMBER) || (m[0] == HITSYNC_HELLO && m[1] == 0 && n >= 4);
+        pthread_mutex_lock(&L.mu);
+        ok = l->game_slot == s + 1;
+        if (!ok && !l->game_slot && s != ak_own_slot) {
+            bool taken = false;
+            for (int i = 1; i < MAX_NODES; i++)
+                if (i != self && L.nodes[i].alive && L.nodes[i].game_slot == s + 1) taken = true;
+            if (taken) l->claim_refused |= who;
+            else if (slot_seen(s)) l->game_slot = (uint8_t)(s + 1), ok = moved = true;
+        }
+        pthread_mutex_unlock(&L.mu);
+    }
+    if (moved) LOG("[ldn] %s is slot %d\n", ipstr(l->ip), s);
+    if (!ok && !l->aux_dropped) {  // (once a link: a lost race at the start is normal, a forger would fill the log)
+        l->aux_dropped = true;
+        if (s >= 0)
+            LOG("[ldn] %s sent a message (type 0x%02X) for slot %d, not its own (%d; ours %d): dropped (logged once)\n",
+                ipstr(l->ip), m[0], s, l->game_slot - 1, ak_own_slot);
+        else
+            LOG("[ldn] %s sent a message (type 0x%02X) for the host or another address: dropped (logged once)\n",
+                ipstr(l->ip), m[0]);
+    }
+    return ok;
 }
 static bool ak_relayed(const uint8_t *m, int n) { return !(n >= 1 && m[0] == AK_MAGIC); }  // (only for the host)
 
@@ -3650,10 +4177,13 @@ static uint32_t ak_banned(const uint8_t *account, const uint8_t *mac) {
     uint64_t now = plat_now_ns();
     uint32_t left = 0;
     pthread_mutex_lock(&ak_mu);
+    bool has_id = !all_zero(account, 8);
     for (int i = 0; i < AK_BANS; i++) {
         if (ak_bans[i].until <= now) continue;
-        bool same = (!all_zero(account, 8) && !memcmp(account, ak_bans[i].account, 8)) ||
-                    (!all_zero(ak_bans[i].mac, 6) && !memcmp(mac, ak_bans[i].mac, 6));
+        // (the id when the hello has one; a MAC only between older builds: every MAC is shown to the whole hub and in
+        // listings, so a player kicked while saying another's MAC would have got that one refused)
+        bool same = has_id ? !memcmp(account, ak_bans[i].account, 8)
+                           : all_zero(ak_bans[i].account, 8) && !all_zero(ak_bans[i].mac, 6) && !memcmp(mac, ak_bans[i].mac, 6);
         uint32_t s = (uint32_t)((ak_bans[i].until - now + 999999999ull) / 1000000000ull);
         if (same && s > left) left = s;
     }
@@ -3690,7 +4220,9 @@ bool ldn_autokick(int slot, int why, const char *name) {
         if (gs == slot + 1) claims++, node = i;
         else if (!gs) unknown++, unknown_node = i;
     }
-    if (!claims && unknown == 1) node = unknown_node;
+    // (by elimination: not a link that said it is a slot another one holds, aux_from: then one of those two isn't
+    // telling the truth, and the one without the slot may be the player whose slot was taken)
+    if (!claims && unknown == 1 && !(ours && L.nodes[unknown_node].claim_refused)) node = unknown_node;
     bool found = node > 0 && claims <= 1;
     if (found) {
         ip = rd32(node_at(L.info, node) + NODE_IP);
@@ -3747,6 +4279,7 @@ bool ldn_autokick(int slot, int why, const char *name) {
 void ldn_autokick_tick(int my_slot) {
     static uint64_t next_member, next_check;
     uint64_t now = plat_now_ns();
+    ak_own_slot = my_slot;
     if (L.state == ST_STATION_CONNECTED && !L.ryu && !L.room && my_slot >= 0 && my_slot < 4 && now >= next_member) {
         next_member = now + AK_MEMBER_NS;
         uint8_t m[3] = {AK_MAGIC, AK_MEMBER, (uint8_t)my_slot};
@@ -3987,11 +4520,18 @@ static uint32_t connect_network(const uint8_t *info, const uint8_t *user, uint16
         return R_CONNECT_FAILURE;
     }
     hset_timeout(s, 0);
+    hset_link_send(s);
     pthread_mutex_lock(&L.mu);
     memcpy(L.info, buf + 8, NETINFO_SIZE);
     L.own_ip = rd32(node_at(L.info, node) + NODE_IP);
     L.subnet = L.own_ip & 0xFFFFFF00u;
-    L.up.s = s, L.up.alive = true, L.up.ip = L.subnet | 1;
+    L.up.s = s, L.up.alive = true, L.up.send_failed = false, L.up.ip = L.subnet | 1;
+    if (!link_start_writer(&L.up)) {
+        L.up.alive = false;
+        pthread_mutex_unlock(&L.mu);
+        hclose(s);
+        return R_CONNECT_FAILURE;
+    }
     L.up.token = rd32(buf + 4), L.up.udp_up = false, L.up.udp_rx_ns = 0;
     L.up.relay_pair = pair, L.up.relay_secret = secret;
     L.up.uaddr = found[i].addr;

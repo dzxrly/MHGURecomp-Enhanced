@@ -284,6 +284,13 @@ test-cheats:
 	$(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/cheats
 	$(O)/settings-test/test-cheats$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/cheats reload
 
+# Host-only test of the mod list's bytes (runtime/net/modlist.c: what the games tell each other in a hub)
+.PHONY: test-modlist
+test-modlist:
+	@mkdir -p $(O)/settings-test
+	$(CC) $(RTFLAGS) tests/test_modlist.c runtime/net/modlist.c -o $(O)/settings-test/test-modlist$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-modlist$(if $(filter windows,$(PLATFORM)),.exe)
+
 test-interpreter:
 	@mkdir -p $(O)/settings-test
 	$(CC) $(RTFLAGS) tests/test_interpreter.c runtime/log.c runtime/interp.c runtime/jit_mem.c runtime/simd_int.c runtime/neon.c $(if $(filter windows,$(PLATFORM)),-lwinpthread,-lpthread) -lm -o $(O)/settings-test/test-interpreter$(if $(filter windows,$(PLATFORM)),.exe)
@@ -525,14 +532,15 @@ $(B)/data/.complete:
 	    done && touch $@ && echo "data: game files in $(B)/data"; \
 	fi
 
+# Run both tools from the repository root so PY, GAME and GEN also accept absolute paths.
 gen:
 	$(PY) tools/gen.py sdk "$(GAME)/exefs/sdk" 0x02400000 "$(GEN)/sdk" --hle runtime/hle/hle_symbols.txt
 	$(PY) tools/gen.py main "$(GAME)/exefs/main" 0x00200000 "$(GEN)/main"
 
 # differential test of the recompiler against Unicorn (tools/test_lift.py)
 test-lift:
-	cd tools && ../$(PY) test_lift.py ../$(GAME)/exefs/main 0x00200000 --tests 6000
-	cd tools && ../$(PY) test_lift.py ../$(GAME)/exefs/sdk 0x02400000 --tests 6000
+	$(PY) tools/test_lift.py "$(GAME)/exefs/main" 0x00200000 --tests 6000
+	$(PY) tools/test_lift.py "$(GAME)/exefs/sdk" 0x02400000 --tests 6000
 
 runtime-objs: $(RT_OBJ)
 
