@@ -388,6 +388,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(menu_theme);
     SAME(language);
     SAME(menu_scale);
+    SAME(forge_scale);
     SAME(menu_confirm);
     SAME(confirm_exit);
     SAME(updates);
@@ -1112,6 +1113,7 @@ void reset_section() {
             m.on = m.name[0] != '_';
         std::sort(mods.draft.begin(), mods.draft.end(),
                   [](const ModEntry &a, const ModEntry &b) { return strcasecmp(a.name, b.name) < 0; });
+        c.forge_scale = f.forge_scale;
         break;
     case CHEATS_PAGE:
         for (int i = 0; i < (int)cheat_tab.draft.size(); ++i)
@@ -1324,6 +1326,7 @@ void mods_rows(std::vector<Row> &r) {
             }
         mods.scan.reset();
     });
+    number(r, "mods.forge.scale", "Forge menu scale (%)", &s.draft.forge_scale, (int)lo("ForgeMenuScale"), (int)hi("ForgeMenuScale"), 10, ini("ForgeMenuScale"));
 }
 void antialiasing_rows(std::vector<Row> &r) {
     enum Method { Off, Fxaa, Msaa, MsaaFxaa, Fsr3, Fsr4, Dlss, Xess };
@@ -2445,6 +2448,7 @@ void settings_panel_request_close() { request_exit.store(true); }
 void settings_panel_request_back() { request_back.store(true); }
 bool settings_panel_dirty() { return is_dirty.load(); }
 int settings_panel_theme() { return s.editing ? s.draft.menu_theme : config_editable().menu_theme; }
+int settings_panel_forge_scale() { return s.editing ? s.draft.forge_scale : config_editable().forge_scale; }
 bool settings_panel_confirming() { return is_confirming.load() || request_exit.load(); }
 bool settings_panel_key(int scancode) {
     if (!is_capturing.load())

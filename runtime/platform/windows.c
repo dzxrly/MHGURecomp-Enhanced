@@ -175,6 +175,11 @@ bool plat_reserve_guest(uint64_t base, uint64_t size) {
     if (p != (void *)(uintptr_t)base) return false;
     g_lo = base;
     g_hi = base + size;
+    // A guard after the window: G2H keeps an address inside it, but a length or a step from there can run up to 4 GB
+    // past its end; reserved and never committed (outside g_lo..g_hi, so the handler leaves it alone), any access there
+    // faults, where something else of ours could otherwise have been mapped. Not having it is not fatal.
+    if (VirtualAlloc((void *)(uintptr_t)(base + size), PLAT_GUEST_GUARD, MEM_RESERVE, PAGE_NOACCESS) != (void *)(uintptr_t)(base + size))
+        rt_log("[plat] no guard reserved after the guest window (%lu)\n", GetLastError());
     AddVectoredExceptionHandler(1, vectored_handler);
     return true;
 }
@@ -311,7 +316,13 @@ static bool narrow_folder(const wchar_t *dir, char *buf, size_t size) {
 
 bool plat_use_folder(const char *utf8, char *buf, size_t size) {
     wchar_t input[MAX_PATH], dir[MAX_PATH];
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, input, MAX_PATH)) return false;
+    if (!*utf8 || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, input, MAX_PATH)) return false;
+    // Reject network and device paths before any directory access. Mapped drive letters still work.
+    for (wchar_t *p = input; *p; p++) if (*p == L'/') *p = L'\\';
+    if (input[0] == L'\\' && (input[1] == L'\\' || (input[1] == L'?' && input[2] == L'?'))) {
+        rt_log("[plat] %s: a network or device path, not used (a mapped drive letter is)\n", utf8);
+        return false;
+    }
     DWORD n = GetFullPathNameW(input, MAX_PATH, dir, NULL);
     if (!n || n >= MAX_PATH) return false;
     SHCreateDirectoryExW(NULL, dir, NULL);

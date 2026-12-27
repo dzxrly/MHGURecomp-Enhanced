@@ -72,7 +72,7 @@ static bool colorspace_ext;
 static PFN_vkSetHdrMetadataEXT set_hdr_metadata;
 
 static pthread_mutex_t g_vk_mutex = PTHREAD_MUTEX_INITIALIZER;
-static volatile bool g_vk_owner;  // who holds it: exit() may run inside a submission, from the guest's own code
+static __thread bool vk_held;  // this thread holds it: exit() may run inside a submission, from the guest's own code
 static bool exiting;     // exit() has begun: the driver's own teardown may be one step away
 static pthread_t vk_exit_thread;  // the thread running exit(): it may still enter here (the atexit handler drains)
 
@@ -84,10 +84,13 @@ void vk_lock(void) {
         pthread_mutex_unlock(&g_vk_mutex);
         for (;;) sleep(3600);  // (not pause(): mingw-w64 has no pause, sleep is in both unistd.h)
     }
-    if (g_vk_owner != pthread_self()) g_vk_owner = pthread_self();  // (re-entry by the holder: leave it recorded)
+    vk_held = true;
 }
 
-void vk_unlock(void) { pthread_mutex_unlock(&g_vk_mutex); }
+void vk_unlock(void) {
+    vk_held = false;
+    pthread_mutex_unlock(&g_vk_mutex);
+}
 
 // ================================================================== instance / device
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
@@ -769,13 +772,19 @@ static VkRenderPass window_pass(VkFormat fmt, bool clear, VkImageLayout final) {
                                  .finalLayout = final};
     VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref};
-    VkSubpassDependency dep = {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
-                               .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                               .srcAccessMask = VK_ACCESS_ALL_WRITES,
-                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
+    // A screenshot must wait for the window pass to finish the transition to its final layout.
+    VkSubpassDependency dep[2] = {
+        {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_ALL_WRITES,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT},
+        {.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT}};
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &a,
-                                 .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
+                                 .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 2, .pDependencies = dep};
     VkRenderPass rp;
     VK_CHECK(vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp));
     if (nmade < 8) made[nmade++] = (Made){fmt, clear, final, rp};
@@ -941,6 +950,25 @@ static VkSemaphore binary_semaphore(void) {
 typedef struct { uint32_t image; VkSemaphore acquired; bool direct; } Frame;
 static Frame cur_frame;
 
+// A window can be minimised after frame_begin checked it. While waiting under vk_lock, give exit_handler a
+// chance to drain the device. Only retry when no image was acquired and the semaphore is still unsignalled.
+static VkResult acquire_window_image(void) {
+    PFN_vkAcquireNextImageKHR acquire = use_present_proxy() ? fg_api.acquire : vkAcquireNextImageKHR;
+    VkResult r;
+    step_begin(STEP_ACQUIRE);
+    while ((r = acquire(g_vk.dev, g_vk.swapchain, 100000000ull, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image)) == VK_TIMEOUT ||
+           r == VK_NOT_READY) {
+        if (vk_exiting()) break;
+        if (SDL_GetWindowFlags(ui_window()) & SDL_WINDOW_MINIMIZED) {
+            swapchain_ready = false;
+            break;
+        }
+        if (r == VK_NOT_READY) SDL_DelayNS(200000);
+    }
+    step_end();
+    return r;
+}
+
 // Acquire the next window image and begin its render pass (cleared to black). false: nothing to draw into.
 static bool frame_begin(bool direct) {
     int w, h;
@@ -962,18 +990,13 @@ static bool frame_begin(bool direct) {
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
     vk_wait_seq(slot_seq[slot]);
-    PFN_vkAcquireNextImageKHR acquire = use_present_proxy() ? fg_api.acquire : vkAcquireNextImageKHR;
-    step_begin(STEP_ACQUIRE);
-    VkResult r = acquire(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
-    step_end();
+    VkResult r = acquire_window_image();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
         if (!swapchain_ready || !g_vk.swapchain) return false;
-        acquire = use_present_proxy() ? fg_api.acquire : vkAcquireNextImageKHR;
-        step_begin(STEP_ACQUIRE);
-        r = acquire(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
-        step_end();
+        r = acquire_window_image();  // reselect the owner after recreation
     }
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;  // exiting or minimised, no image acquired
     if (r == VK_ERROR_DEVICE_LOST) vk_lost_report("device lost during acquire");
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
@@ -1321,7 +1344,7 @@ void vk_shaders_init(void);
 static void exit_handler(void) {
     vk_exit_thread = pthread_self();
     __atomic_store_n(&exiting, true, __ATOMIC_RELEASE);
-    if (g_vk.dev && g_vk_owner != pthread_self()) {  // (inside a submission already: the holder is us, don't self-lock)
+    if (g_vk.dev && !vk_held) {  // (inside a submission already: the holder is us, don't self-lock)
         pthread_mutex_lock(&g_vk_mutex);
         pthread_mutex_unlock(&g_vk_mutex);
     }

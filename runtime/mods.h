@@ -24,6 +24,7 @@ struct Module;
 
 void mods_make_dir(void);  // creates an empty mods/ (standalone: shows players where mods go)
 int mods_romfs_layers(const char **out, int max);  // host folders to layer over the RomFS, in order
+const char *mods_layer_mod(int i);  // the mod (its folder's name) of the i-th of those
 int mods_loaded(const char **out, int max);  // the mods running (folder names, load order): how many, up to max given
 const char *mods_keyboard_mouse_prompt_pack(void);  // selected Auto layer's private atlas pack, or NULL
 void mods_patch_module(struct Module *m, const uint8_t build_id[32]);  // exefs patches for a loaded module
@@ -50,6 +51,7 @@ void pushstep_init(void);
 void hitsync_init(void);
 void urgentcredit_init(void);
 void dummy_init(void);
+void dummy_set_id(int id);  // MHGU_CONTROL dummyid <n>
 void partsync_init(void);
 void emsync_init(void);
 void mashrate_init(void);  // mashing out of a stun at the Switch's rate at high frame rates (runtime/hle/mashrate.c)
@@ -72,4 +74,5 @@ void emjump_init(void);  // Plesioth's hop out of the water on the 30 fps arc (r
 
 void walkcycle_init(void);  // [Graphics] FixWalkCycle: the village walk's lurch evened out as it loads (runtime/hle/walkcycle.c)
 
+void partmodel_init(void);  // retry failed loads and reload missing armour
 void fastload_init(void);  // shorter transitions when not in a network session (runtime/hle/fastload.c)

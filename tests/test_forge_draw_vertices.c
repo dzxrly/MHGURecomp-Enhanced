@@ -25,6 +25,12 @@ uint32_t hle_register(const char *name, HostFn fn) { (void)name; (void)fn; abort
 uint32_t guest_sym(const char *name) { (void)name; abort(); }
 void guest_call(Cpu *c, uint32_t a) { (void)c; (void)a; abort(); }
 const char *romfs_host_path(const char *p) { (void)p; abort(); }
+const char *plat_utf8_path(const char *path, char *buf, size_t size) { (void)path; (void)buf; (void)size; abort(); }
+void config_path(char *buf, size_t size) { (void)buf; (void)size; abort(); }
+void overlay_ini_load(const char *data, size_t n) { (void)data; (void)n; abort(); }
+void *overlay_font_copy(const void *data, size_t n, int font_no, const char *what) {
+    (void)data; (void)n; (void)font_no; (void)what; abort();
+}
 void forge_format(char *out, size_t n, const char *fmt, Cpu *c, int reg, uint32_t stk) {
     (void)out; (void)n; (void)fmt; (void)c; (void)reg; (void)stk; abort();
 }

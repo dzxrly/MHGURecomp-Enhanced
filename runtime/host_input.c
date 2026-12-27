@@ -28,6 +28,7 @@
 #include "config.h"
 #include "forge_keybinds.h"
 #include "keymap.h"
+#include "mods.h"
 #include "pause.h"
 #include "settings_panel.h"
 #include "menu_confirm.h"
@@ -330,6 +331,7 @@ static void control_poll(void) {
                 LOG("[control] anisotropic filtering %dx\n", config_live_aniso());
                 continue;
             }
+            if (!strcmp(cmd, "dummyid")) { dummy_set_id(atoi(arg)); continue; }
             if (!strcmp(cmd, "msaa")) { void vk_set_msaa(uint32_t); vk_set_msaa((uint32_t)atoi(arg)); continue; }
             if (!strcmp(cmd, "gpuprof")) { extern volatile int g_gpuprof_request; g_gpuprof_request = 1; continue; }
             if (!strcmp(cmd, "hudtrace")) { g_hudtrace_request = 1; continue; }
@@ -759,14 +761,27 @@ static void open_pad(SDL_JoystickID id) {
     pads_publish();
 }
 
+// SDL reports a resting thumb or grip as a button on these controllers. In the settings chooser only,
+// ignore those touches both when picking a controller and while waiting for the press to be released.
+static bool pad_touch_sensor(SDL_Gamepad *p, int button) {
+    bool stick = button == SDL_GAMEPAD_BUTTON_MISC3 || button == SDL_GAMEPAD_BUTTON_MISC4;
+    bool grip = button == SDL_GAMEPAD_BUTTON_MISC5 || button == SDL_GAMEPAD_BUTTON_MISC6;
+    if (!stick && !grip) return false;
+    int vendor = SDL_GetGamepadVendor(p);
+    if (vendor == 0x28de) return true;  // Valve
+    int product = SDL_GetGamepadProduct(p);
+    return vendor == 0x0f0d && (product == 0x01ab || product == 0x0196) && stick;  // HORI Wireless HORIPAD for Steam
+}
+
 // A button pressed on another open controller: that one is read from now on (with a controller chosen in the
 // settings, only that one). Not in the first half second after it opened (a device whose buttons read as held sends
 // their presses then, and would take over at startup). While the settings menu waits for a press to choose the
 // controller, any controller's press is that choice.
-static void pad_pressed(SDL_JoystickID id) {
+static void pad_pressed(SDL_JoystickID id, int button) {
     int i = find_pad(id);
     if (i < 0 || plat_now_ns() - pads[i].opened_ns < 500000000ull) return;
     if (settings_panel_controller_capture()) {
+        if (pad_touch_sensor(pads[i].pad, button)) return;
         char v[160];
         pad_value(pads[i].pad, v, sizeof v);
         settings_panel_controller(v);
@@ -848,7 +863,7 @@ void host_input_event(const SDL_Event *e) {
     mods_mouse_event(e);
     mods_key_event(e);
     if (e->type == SDL_EVENT_KEYMAP_CHANGED) chat_refresh_key_name(true);
-    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) pad_pressed(e->gbutton.which);
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) pad_pressed(e->gbutton.which, e->gbutton.button);
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
         (int)e->key.scancode == config_live_pause_key() && pause_wanted() && pause_resume()) return;
     if (overlay_event(e)) return;  // (Forge's menu open: keyboard and mouse are its)
@@ -1236,7 +1251,8 @@ void host_input_update(void) {
 
     if (pick_swallow) {
         bool down = false;
-        for (int i = 0; pad && i < SDL_GAMEPAD_BUTTON_COUNT && !down; i++) down = SDL_GetGamepadButton(pad, (SDL_GamepadButton)i);
+        for (int i = 0; pad && i < SDL_GAMEPAD_BUTTON_COUNT && !down; i++)
+            down = SDL_GetGamepadButton(pad, (SDL_GamepadButton)i) && !pad_touch_sensor(pad, i);
         if (!down) pick_swallow = false;
     }
     if (pad && !pick_swallow && !settings_panel_controller_capture()) {

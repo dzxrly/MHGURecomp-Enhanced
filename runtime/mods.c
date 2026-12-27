@@ -49,6 +49,9 @@ int mods_loaded(const char **out, int max) {
     return n < 0 ? 0 : n;
 }
 
+static const char *g_layer_mod[MAX_MODS];
+const char *mods_layer_mod(int i) { return i >= 0 && i < MAX_MODS && g_layer_mod[i] ? g_layer_mod[i] : "?"; }
+
 int mods_romfs_layers(const char **out, int max) {
     list_mods();
     int k = 0;
@@ -76,6 +79,7 @@ int mods_romfs_layers(const char **out, int max) {
             }
             snprintf(g_prompt_pack, sizeof g_prompt_pack, "%s/keyboard_mouse_prompts.bin", path);
         }
+        if (k < MAX_MODS) g_layer_mod[k] = g_names[i];
         out[k++] = strdup(path);
         LOG("[mods] %s: romfs %s\n", g_names[i], path);
     }
@@ -459,8 +463,8 @@ static void ips(Apply *a, const char *path) {
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint8_t *b = malloc(len > 0 ? len : 1);
-    long got = (long)fread(b, 1, len, f);
+    uint8_t *b = len >= 0 ? malloc(len > 0 ? (size_t)len : 1) : NULL;  // (ftell's -1: no size, read as a bad patch)
+    long got = b ? (long)fread(b, 1, (size_t)len, f) : 0;
     fclose(f);
     bool i32 = got >= 5 && !memcmp(b, "IPS32", 5);
     if (!i32 && (got < 5 || memcmp(b, "PATCH", 5))) { a->bad++; free(b); return; }

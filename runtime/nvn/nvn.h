@@ -115,6 +115,9 @@ typedef struct NvnSync {
 } NvnSync;
 
 // ---- command recording (stored in guest command memory)
+// frame_report.c: what was drawn by the records in those pieces of command memory (address, bytes used), to the log
+void nvn_frame_report(const uint64_t (*pieces)[2], int npieces);
+
 typedef struct {
     uint64_t mem;    // current command memory chunk (record address: cmd_ptr)
     uint64_t size;   // chunk size
@@ -124,10 +127,10 @@ typedef struct {
     bool recording;
     uint64_t guest;  // the guest NVNcommandBuffer*
     // extra room past the game's memory (cmdbuf.c rec): slot + 1 (0: none yet), whether recording into it, and the
-    // game's chunk size and the bytes of it used before
+    // game's chunk, its size and the bytes of it used before
     int ovf;
     bool in_ovf;
-    uint64_t game_size, game_used;
+    uint64_t game_mem, game_size, game_used;
 } NvnCmdBuf;
 
 // Records live in the game's command memory (guest addresses), or past it in the port's own extra room: there an
@@ -146,6 +149,19 @@ typedef struct {
     float f[4];
     uint8_t extra[];
 } CmdRec;
+
+// The record at a list's address, for the executor: NULL (end the list) when it is not one. Lists sit in guest
+// memory, so a jump, a call's handles and a record's size can hold anything: an extra-room address must name an
+// allocated slot, and a record, with its size, must fit in its slot or in the guest window. (Recording itself uses
+// cmd_ptr: its addresses are the port's own.)
+static inline CmdRec *cmd_rec(uint64_t a) {
+    uint64_t slot = a >> 32, room = slot ? CMD_OVF_SIZE : GUEST_SPACE;
+    uint32_t off = (uint32_t)a;
+    if (slot && (slot > CMD_OVF_SLOTS || !g_cmd_ovf[slot - 1])) return NULL;
+    if (off > room - sizeof(CmdRec)) return NULL;
+    CmdRec *r = (CmdRec *)cmd_ptr(a);
+    return r->size >= sizeof(CmdRec) && r->size <= room - off ? r : NULL;
+}
 
 enum {
     CMD_END = 0, CMD_JUMP, CMD_CALL,

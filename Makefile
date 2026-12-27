@@ -26,7 +26,7 @@ GENFLAGS := -O2 -fno-strict-aliasing -ffp-contract=off -fno-math-errno -Wno-retu
 GEN_SRC  := $(wildcard $(GEN)/main/*.c) $(wildcard $(GEN)/sdk/*.c)
 GEN_OBJ  := $(patsubst $(GEN)/%.c,$(O)/gen/%.o,$(GEN_SRC)) $(O)/gen/tools/gamelib_entry.o
 RT_SRC   := $(wildcard runtime/*.c) $(wildcard runtime/hle/*.c) $(wildcard runtime/services/*.c) $(wildcard runtime/net/*.c) \
-            runtime/nvn/objects.c runtime/nvn/bcn.c runtime/nvn/cmdbuf.c runtime/nvn/nvn_args.c runtime/nvn/tegra.c runtime/nvn/formats.c \
+            runtime/nvn/objects.c runtime/nvn/bcn.c runtime/nvn/cmdbuf.c runtime/nvn/frame_report.c runtime/nvn/nvn_args.c runtime/nvn/tegra.c runtime/nvn/formats.c \
             runtime/nvn/backend_null.c runtime/nvn/astc.c runtime/nvn/maxwell/translate.c $(wildcard runtime/nvn/vulkan/*.c) \
             $(wildcard runtime/nvn/vulkan/temporal/*.c runtime/nvn/vulkan/temporal/*/*.c) \
             runtime/platform/$(PLATFORM).c
@@ -175,6 +175,7 @@ FFX_GPU  := $(FFX)/include/FidelityFX/gpu
 FFX_PASS := $(FFX)/src/backends/vk/shaders/fsr3upscaler
 $(O)/fsr/src/ffx_fsr3_glsl.c.o: FSRFLAGS += -DFFX_GPU_DIR='"$(FFX_GPU)"' -DFFX_PASS_DIR='"$(FFX_PASS)"'
 $(O)/fsr/src/ffx_fsr3_glsl.c.o: $(wildcard $(FFX_GPU)/*.h $(FFX_GPU)/*/*.h $(FFX_PASS)/*.glsl)
+$(O)/fsr/upstream/ffx-1.1.4/sdk/src/backends/shared/ffx_shader_blobs.cpp.o: $(wildcard $(FFX)/src/backends/shared/blob_accessors/*.h)
 RTFLAGS  += -I$(FSR)/include -Ithird_party/ffx-api
 RTFLAGS  += -Ithird_party/ngx/include
 RTFLAGS  += -Iruntime/nvn/vulkan -Ithird_party/xess/include
@@ -356,16 +357,16 @@ $(O)/rt/%.o: runtime/%.c $(RT_HDRS)
 $(O)/rt/forge_imgui.o: runtime/forge_imgui_thunks.inc $(IMGUI)/cimgui.h
 $(O)/rt/forge_imgui.o: RTFLAGS += -DCIMGUI_NO_EXPORT -Wno-unused-variable
 
-$(O)/rt/overlay.o: runtime/overlay.cpp runtime/overlay.h runtime/forge.h runtime/settings_input.h
+$(O)/rt/overlay.o: runtime/overlay.cpp runtime/overlay.h runtime/forge.h runtime/settings_input.h $(IMGUI)/imgui/imconfig.h $(IMGUI)/imgui/imstb_truetype.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) $(if $(filter 1,$(NULL_GPU)),-DMHGU_NULL_BACKEND) -Wall -Iruntime -c $< -o $@
 
 $(O)/rt/settings_panel.o: runtime/settings_panel.cpp $(O)/version.id runtime/settings_panel.h runtime/modorder.h runtime/config.h runtime/settings_locale.h runtime/settings_icons.h runtime/app_actions.h runtime/overlay.h runtime/net/net.h \
-                         runtime/keymap.h runtime/keyboard_mouse_input.h
+                         runtime/keymap.h runtime/keyboard_mouse_input.h $(IMGUI)/imgui/imconfig.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -DMHGU_VERSION='"$(VERSION)"' -Wall -Iruntime -c $< -o $@
 
-$(O)/imgui/%.o: $(IMGUI)/%.cpp
+$(O)/imgui/%.o: $(IMGUI)/%.cpp $(IMGUI)/imgui/imconfig.h $(IMGUI)/imgui/imstb_truetype.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -w -c $< -o $@
 

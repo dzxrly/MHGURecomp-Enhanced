@@ -84,6 +84,7 @@ static void boot(const char *root) {
     emjump_init();
     walkcycle_init();
     fastload_init();
+    partmodel_init();  // retry failed loads and reload missing armour
     shellstep_init();
     poslock_init();
     atkstep_init();

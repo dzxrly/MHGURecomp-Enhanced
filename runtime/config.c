@@ -140,6 +140,7 @@
     /* [Application] */ \
     .language = MENU_LANG_GAME, \
     .menu_scale = 100, \
+    .forge_scale = 100, \
     .confirm_exit = 1, \
     .updates = UPDATES_ASK, \
     .menu_theme = THEME_HUNTER, \
@@ -645,6 +646,12 @@ static const char DEFAULT_INI[] =
     "; Default: 100\n"
     "MenuScale = 100\n"
     "\n"
+    "; Size of the Forge menu (the Forge plugins' settings), its text and the rest of it, in percent. What plugins draw\n"
+    "; over the game keeps its size\n"
+    "; Between 50 and 300\n"
+    "; Default: 100\n"
+    "ForgeMenuScale = 100\n"
+    "\n"
     "; Performance overlay\n"
     "PerformanceOverlay = Off\n"
     "; Overlay position\n"
@@ -916,6 +923,7 @@ const ConfigSetting g_settings[] = {
     {"Application", "ButtonIcons", SET_CHOICE, F(button_icons), 0, 0, 0, "Xbox,Switch,PlayStation", NULL, false, ERR_ICONS},
     {"Application", "Theme", SET_CHOICE, F(menu_theme), 0, 0, 0, "Gold,Blue,Hunter", NULL, false, ERR_MISC},
     {"Application", "MenuScale", SET_INT, F(menu_scale), 0, 50, 200, NULL, NULL, false, ERR_SCALE},
+    {"Application", "ForgeMenuScale", SET_INT, F(forge_scale), 0, 50, 300, NULL, NULL, false, ERR_SCALE},
     ON_OFF("Application", "PerformanceOverlay", performance_overlay.enabled, false),
     {"Application", "PerformanceOverlayPosition", SET_CHOICE, F(performance_overlay.corner), 0, 0, 0,
      "TopLeft,TopRight,BottomLeft,BottomRight", NULL, false, ERR_MISC},

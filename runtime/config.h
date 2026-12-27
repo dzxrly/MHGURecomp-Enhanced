@@ -96,6 +96,7 @@ typedef struct {
     int button_icons;         // 0: Xbox, 1: Switch, 2: PlayStation (visual guides only)
     int language;             // MENU_LANG_*: host UI language, or follow the game
     int menu_scale;           // host UI text/layout scale, 50..200 percent
+    int forge_scale;          // [Application] ForgeMenuScale: Forge's window (runtime/overlay.cpp), 50..300 percent
     int menu_confirm;         // independent confirmation policy for the host settings menu
     int confirm_exit;         // ask before closing the application
     int fsr;                  // [Graphics] TemporalUpscaling (legacy alias FSR): one FSR / DLSS backend

@@ -11,6 +11,7 @@ extern "C" {
 uint32_t g_render_size[2];
 float g_render_aspect;
 // These unrelated overlay exports survive MinGW section GC; this test must never call them.
+void rt_log(const char *, ...) { std::abort(); }
 SDL_Window *ui_window(void) { std::abort(); }
 bool SDLCALL SDL_ShowCursor(void) { std::abort(); }
 bool SDLCALL SDL_HideCursor(void) { std::abort(); }

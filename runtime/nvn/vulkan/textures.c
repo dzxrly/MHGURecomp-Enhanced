@@ -525,7 +525,7 @@ static void upload_pending(TexBackend *b) {
     b->ms_valid = false;
     if (w > b->width) w = b->width;
     if (h > b->height) h = b->height;
-    VkSpan s = vk_transient_copy(px, (uint64_t)stride * h, 16);
+    VkSpan s = vk_staging_copy(px, (uint64_t)stride * h, 16);
     free(px);
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = stride / 4,
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
@@ -540,6 +540,29 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
+    // The storage is hashed, deswizzled and copied from guest memory with the builder's sizes: it must lie inside the
+    // guest window (vk_pages_changed's test, over the whole window: textures need not be in the heap). Dimensions past
+    // any real texture's are refused first, so the sizes below cannot wrap.
+    // (A linear texture's rows are read stride apart after its layers' offsets: bounded generously, as real ones sit
+    // far below the window's end.)
+    const TexLayout *tl = &t->layout;
+    bool bad = tl->width > 65536 || tl->height > 65536 || tl->depth > 65536 || tl->layers > 65536 || tl->levels > 32 ||
+               t->addr >= GUEST_SPACE;
+    if (!bad) {
+        typedef unsigned __int128 u128;
+        u128 span = (u128)tegra_layer_size(tl) * (tl->layers ? tl->layers : 1);
+        if (t->stride) span += (u128)t->stride * tl->height + (u128)tl->width * 16;
+        bad = span > GUEST_SPACE - t->addr;
+    }
+    if (bad) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            LOG("[vk] texture at %llx (%ux%ux%u, %u layers, %u levels) outside the guest window: not uploaded (logged once)\n",
+                (unsigned long long)t->addr, tl->width, tl->height, tl->depth, tl->layers, tl->levels);
+        }
+        return;
+    }
     uint64_t total = tegra_total_size(&t->layout);
     const uint8_t *mem = (const uint8_t *)G2H((uint32_t)t->addr);
     bool prompts_changed;
@@ -585,7 +608,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
                 if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
                 else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
-                VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
+                VkSpan s = vk_staging((uint64_t)l.w * l.h * 4, 16);
                 astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
                 free(blocks);
                 VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
@@ -598,7 +621,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
             uint32_t out_row = expand ? l.wb * 4 : row;
-            VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
+            VkSpan s = vk_staging((uint64_t)out_row * l.hb * l.d, 16);
             uint8_t *lin = expand ? malloc(sz) : s.ptr;
             if (linear) {
                 for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * t->stride, row);

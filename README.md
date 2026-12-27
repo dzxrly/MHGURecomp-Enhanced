@@ -167,7 +167,7 @@ In **F1 → Cheats**, switch individual cheats on or off, then Save to apply wit
 
 ### Forge plugins
 
-Put the plugin's `romfs/` in its own mod folder. The built-in Forge 1.5.1 compatibility layer loads the plugin. Open its settings with **Insert → Plugin UI**.
+Put the plugin's `romfs/` in its own mod folder. The built-in Forge 1.5.1 compatibility layer loads the plugin. Open its settings with **Insert → Plugin UI**. Adjust the Forge window size in **F1 → Mods → Forge menu scale (%)** from 50% to 300% (default 100%) and click Save. In-game plugin overlays keep their original size.
 
 ## Updates and troubleshooting
 

@@ -23,16 +23,19 @@ int main(void) {
 
     unsigned rows = 0;
     bool loading = false;
-    assert(!hud_note_loading_row(&rows, 200, &loading));
-    assert(hud_note_loading_row(&rows, 168, &loading));  // Reticle or first backdrop row
-    assert(hud_note_loading_row(&rows, 168.2f, &loading));  // Another tile, same row
+    assert(!hud_note_loading_row(&rows, -30, 200, &loading));
+    assert(!hud_note_loading_row(&rows, 650, 168, &loading));  // Reticle crossing a backdrop row
+    assert(!rows && !loading);
+    assert(hud_note_loading_row(&rows, -30, 168, &loading));  // First backdrop tile
+    assert(hud_note_loading_row(&rows, 549, 168.2f, &loading));  // Another tile, same row
     assert(!loading);
-    assert(hud_note_loading_row(&rows, 433, &loading));
+    assert(hud_note_loading_row(&rows, 549, 433, &loading));
     assert(loading);
-    assert(!hud_note_loading_row(&rows, 400, &loading) && loading);
+    assert(!hud_note_loading_row(&rows, 549, 400, &loading) && loading);
 
     rows = 0;
-    assert(hud_note_loading_row(&rows, 570, &loading) && !loading);  // New pass
+    loading = false;
+    assert(hud_note_loading_row(&rows, 0, 570, &loading) && !loading);  // New pass
 
     puts("HUD layout: long bars, item/ammo selector and loading backdrop OK");
 }

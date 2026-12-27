@@ -12,7 +12,9 @@ static inline bool hud_status_is_top_left(float x, float y) {
 }
 
 // Multiple tiles on one backdrop row count as one observation.
-static inline bool hud_note_loading_row(unsigned *rows, float y, bool *loading) {
+static inline bool hud_note_loading_row(unsigned *rows, float x, float y, bool *loading) {
+    // The first tile of a pass must cover the left edge. A reticle can cross the same row.
+    if (!*rows && x > 0.0f) return false;
     unsigned row = fabsf(y - 168.0f) < 0.3f ? 1u : fabsf(y - 433.0f) < 0.3f ? 2u
                  : fabsf(y - 570.0f) < 0.3f ? 4u : 0u;
     *rows |= row;
